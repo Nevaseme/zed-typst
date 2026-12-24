@@ -1,0 +1,19 @@
+Zed Typst is an independent Windows build by Nevaseme. It is not sponsored
+or endorsed by Zed Industries, Inc. Zed is a trademark of Zed Industries, Inc.
+
+The editor is based on https://github.com/zed-industries/zed, GPL-3.0-or-later.
+This release adds the Windows Typst preview module and toolbar, Wry integration,
+a separate development-channel identity, app name, and artwork. The Manager
+sets up a dedicated user profile. Release date and exact revisions are in the
+associated GitHub release, BUILD.json and package.json.
+Source and build scripts: https://github.com/Nevaseme/zed-typst/releases
+Use the tag in package.json to access the corresponding source for this copy.
+Download editor-sources.zip and dependency-sources.zip from the same release.
+See LICENSE-GPL, LICENSE-APACHE, RUST-PACKAGES.tsv, dependency-notices.zip.
+
+Tinymist 0.15.14: https://github.com/Myriad-Dreamin/tinymist/tree/v0.15.14
+Typst 0.2.2 extension: https://github.com/weethet/typst.zed
+Typst grammar: https://github.com/uben0/tree-sitter-typst/tree/abe60cbed7986ee475d93f816c1be287f220c5d8
+ConPTY: https://github.com/microsoft/terminal
+See the separate license and notice files in this directory.
+WebView2 Runtime is supplied by the operating environment.

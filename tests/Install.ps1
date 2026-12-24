@@ -1,0 +1,89 @@
+# Use only the test build, which supports a disposable data directory and a local test feed.
+[CmdletBinding()]
+param()
+$ErrorActionPreference='Stop'
+$base=Split-Path $PSScriptRoot
+$files="$base\out\release"
+$test=(New-Item -ItemType Directory -Path "$base\.build\check-$([DateTime]::UtcNow.Ticks)").FullName
+$env:ZTM_TEST_ROOT="$test\profile"
+$env:ZTM_TEST_JSON="$test\release.json"
+$env:ZTM_TEST_ZIP="$files\Zed-Typst-Windows-x64.zip"
+$exe="$base\.build\manager\Manager.test.exe"
+& "$base\builder\Build-Manager.ps1" -Test
+$tag=(Get-Content "$files\BUILD.json" -Raw|ConvertFrom-Json).tag
+$baseTag=$tag -replace '-r\d+$',''
+function Set-Feed([string]$Tag,[switch]$Unprotected,[switch]$BadHash){
+    $assets=foreach($f in Get-ChildItem -LiteralPath $files -File){
+        $name=$f.Name
+        if($name -eq 'Zed-Typst-Windows-x64.zip'){$f=Get-Item -LiteralPath $env:ZTM_TEST_ZIP}
+        $sha=(Get-FileHash -LiteralPath $f.FullName).Hash.ToLowerInvariant()
+        if($BadHash -and $name -eq 'Zed-Typst-Windows-x64.zip'){$sha='0'*64}
+        @{name=$name;size=$f.Length;digest="sha256:$sha";browser_download_url="https://github.com/Nevaseme/zed-typst/releases/download/$Tag/$name"}
+    }
+    @{immutable=!$Unprotected;draft=$false;prerelease=$false;tag_name=$Tag;assets=$assets} |
+        ConvertTo-Json -Depth 5|Set-Content $env:ZTM_TEST_JSON -Encoding utf8NoBOM
+}
+function Read-State { Get-Content "$env:ZTM_TEST_ROOT\state.json" -Raw |ConvertFrom-Json }
+function Invoke-Client([string]$Mode,[int]$Expected=0){
+    $sw=[Diagnostics.Stopwatch]::StartNew()
+    $process=Start-Process -FilePath $exe -ArgumentList "--$Mode" -WindowStyle Hidden -Wait -PassThru
+    if($process.ExitCode -ne $Expected){
+        Get-Content "$env:ZTM_TEST_ROOT\manager.log" -Tail 10 -ErrorAction SilentlyContinue
+        throw "$Mode expected $Expected got $($process.ExitCode)"
+    }
+    "PASS $Mode (exit $Expected, $([math]::Round($sw.Elapsed.TotalSeconds,2)) s)"
+}
+Write-Output "Root=$env:ZTM_TEST_ROOT"
+Set-Feed $tag -Unprotected
+Invoke-Client install 1
+Set-Feed $tag -BadHash
+Invoke-Client install 1
+if(Test-Path "$env:ZTM_TEST_ROOT\state.json"){throw 'Selected rejected release'}
+Set-Feed $tag
+Invoke-Client install
+$before=Read-State
+if(!$before.tabs -or !$before.auto -or $before.current.tag -ne $tag){throw 'Wrong installed version'}
+$first=$before.current.directory
+$profile="$env:ZTM_TEST_ROOT\data\config\settings.json"
+Add-Content -LiteralPath $profile -Value ' '
+$settings=(Get-FileHash -LiteralPath $profile).Hash
+$held=[IO.File]::Open("$env:ZTM_TEST_ROOT\progress.json",'Open','Read','Read')
+try{ Invoke-Client update }finally{ $held.Dispose() }
+if(Get-ChildItem -LiteralPath $env:ZTM_TEST_ROOT -File | Where-Object Name -like 'progress.json.*'){throw 'Leaked temporary progress file'}
+if((Read-State).current.directory -ne $first){throw 'Redundant install'}
+$revision=[long]($tag.Split('-')[-1].Substring(1))
+$newTag="$baseTag-r$($revision+1)"
+$next="$test\new.zip"
+Copy-Item -LiteralPath $env:ZTM_TEST_ZIP -Destination $next
+$env:ZTM_TEST_ZIP=$next
+$zip=[IO.Compression.ZipFile]::Open($next,[IO.Compression.ZipArchiveMode]::Update)
+try{
+    $entry=$zip.GetEntry('package.json')
+    $stream=[IO.StreamReader]::new($entry.Open())
+    $meta=$stream.ReadToEnd()|ConvertFrom-Json -AsHashtable
+    $stream.Dispose()
+    $entry.Delete()
+    $meta.tag=$newTag
+    $entry=$zip.CreateEntry('package.json')
+    $writer=[IO.StreamWriter]::new($entry.Open())
+    $writer.Write(($meta|ConvertTo-Json -Depth 8));$writer.Dispose()
+}finally{$zip.Dispose()}
+Set-Feed $newTag -BadHash
+Invoke-Client update 1
+if((Read-State).current.directory -ne $first){throw 'Replaced working build on failure'}
+Set-Feed $newTag
+[IO.File]::SetLastWriteTimeUtc("$env:ZTM_TEST_ROOT\checked",[datetime]::UtcNow.AddDays(-1))
+Invoke-Client auto
+if((Read-State).current.tag -ne $newTag -or (Read-State).previous.directory -ne $first){throw 'Automatic update failed'}
+Invoke-Client rollback
+if((Read-State).current.directory -ne $first -or (Read-State).auto){throw 'Rollback failed'}
+Invoke-Client auto
+if((Read-State).current.directory -ne $first){throw 'Overrode automatic pause'}
+if((Get-FileHash -LiteralPath $profile).Hash -ne $settings){throw 'User settings overwritten'}
+if(Test-Path -LiteralPath "$env:LOCALAPPDATA\Programs\Zed\Zed.exe"){
+    Invoke-Client official
+    if((Read-State).tabs){throw 'Official mode failed'}
+    Invoke-Client tabs
+    if(!(Read-State).tabs){throw 'Return to tabs failed'}
+}
+Write-Output 'PASS immutable metadata, download validation, atomic activation, auto-update, settings, rollback'

@@ -3,18 +3,14 @@
 #set heading(numbering: "1.")
 #let accent = rgb("#146257")
 #show heading: set text(fill: accent)
-#text(size: 9pt, fill: accent)[ZED TYPST   /   RESEARCH NOTE]
-#v(12pt)
 #text(size: 23pt, weight: "bold")[温度と反応速度]
-#v(8pt)
-F8 で右にプレビューを開き、表の値を変えてみましょう。
 
 = モデル
 温度 $T$ と速度定数 $k$ の関係をアレニウスの式で表します。
 $ k = A exp(- E_a / (R T)) $
 
 = 実験メモ
-表の数値を編集して、右側で変化を確認してください。以下は例示用の値です。
+表の値は例です。0.121 を書き換えると、保存前にプレビューに反映されます。
 
 #table(
   columns: (1fr, 1fr, 1fr),

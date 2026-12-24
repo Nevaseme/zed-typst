@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Windows.Forms;
+
+internal sealed class MainForm:Form {
+    static readonly Color Ink=Color.FromArgb(27,39,43),Gray=Color.FromArgb(77,91,96),
+        Accent=Color.FromArgb(10,99,87),Line=Color.FromArgb(211,219,222);
+    readonly Label title,detail,status;
+    readonly Button primary,update,menu;
+    readonly CheckBox follow;
+    readonly ProgressBar bar;
+    readonly ContextMenuStrip options;
+    readonly ToolStripMenuItem change,previous,repair;
+    readonly LinkLabel sample,folder,log;
+    readonly Timer timer=new Timer{Interval=600};
+    bool setting,waiting;
+    string last;
+    Process job;
+    float scale=1;
+
+    Label LabelAt(int x,int y,int w,int h,float size,Color color,bool bold=false){
+        var l=new Label{Bounds=new Rectangle(x,y,w,h),ForeColor=color,TextAlign=ContentAlignment.MiddleLeft,
+            Font=new Font("Yu Gothic UI",size,bold?FontStyle.Bold:FontStyle.Regular),UseMnemonic=false,AutoEllipsis=true};
+        Controls.Add(l);return l;
+    }
+    Button ButtonAt(string text,int x,int y,int w,int h,Action action,bool strong=false){
+        var b=new Button{Text=text,Bounds=new Rectangle(x,y,w,h),FlatStyle=FlatStyle.Flat,Cursor=Cursors.Hand,
+            ForeColor=strong?Color.White:Ink,BackColor=strong?Accent:Color.White,
+            Font=new Font("Yu Gothic UI",10.5f,strong?FontStyle.Bold:FontStyle.Regular)};
+        b.FlatAppearance.BorderColor=strong?Accent:Line;
+        b.FlatAppearance.MouseOverBackColor=strong?Color.FromArgb(6,79,70):Color.FromArgb(236,245,244);
+        b.EnabledChanged+=(o,e)=>{
+            b.BackColor=b.Enabled?(strong?Accent:Color.White):Color.FromArgb(244,246,247);
+            b.FlatAppearance.BorderColor=b.Enabled&&strong?Accent:Line;
+        };
+        b.Click+=(o,e)=>Safe(action);Controls.Add(b);return b;
+    }
+    LinkLabel Link(string text,int x,int y,Action click){
+        var l=new LinkLabel{Text=text,AutoSize=true,Location=new Point(x,y),LinkColor=Accent,ActiveLinkColor=Ink,
+            LinkBehavior=LinkBehavior.HoverUnderline,Font=new Font("Yu Gothic UI",10)};
+        l.LinkClicked+=(o,e)=>Safe(click);Controls.Add(l);return l;
+    }
+    void Safe(Action action){
+        try{action();}catch(Exception ex){MessageBox.Show(this,ex.Message,Text,MessageBoxButtons.OK,MessageBoxIcon.Warning);}
+    }
+    void Start(string cmd){job=Manager.StartWorker(cmd);last="";RefreshState();}
+    void Launch(string doc){Manager.Launch(doc);Close();}
+    static void Open(string value){Process.Start(new ProcessStartInfo(value){UseShellExecute=true});}
+    bool Confirm(string text){return MessageBox.Show(this,text,Text,MessageBoxButtons.OKCancel,MessageBoxIcon.Information)==DialogResult.OK;}
+    ToolStripMenuItem Item(string label,Action click){
+        var item=new ToolStripMenuItem(label);
+        item.Click+=(o,e)=>Safe(click);options.Items.Add(item);return item;
+    }
+    internal MainForm(){
+        AutoScaleDimensions=new SizeF(96,96);AutoScaleMode=AutoScaleMode.Dpi;
+        StartPosition=FormStartPosition.CenterScreen;MaximizeBox=false;FormBorderStyle=FormBorderStyle.FixedSingle;
+        Font=new Font("Yu Gothic UI",10);ClientSize=new Size(480,221);BackColor=Color.White;
+        Text="Zed Typst Manager";Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        title=LabelAt(19,14,289,31,12,Ink,true);
+        detail=LabelAt(20,44,301,25,10,Gray);
+        primary=ButtonAt("インストール",322,22,137,40,()=>{
+            if(Manager.State().current==null)Start("install");else Launch(null);
+        },true);
+        follow=new CheckBox{Text="起動時に自動更新",Bounds=new Rectangle(22,82,225,32),ForeColor=Ink};
+        follow.CheckedChanged+=(o,e)=>{if(!setting)Safe(()=>Start(follow.Checked?"resume":"pause"));};
+        Controls.Add(follow);
+        update=ButtonAt("更新を確認",322,80,137,34,()=>Start("update"));
+        status=LabelAt(20,119,439,43,9.8f,Gray);
+        bar=new ProgressBar{Bounds=new Rectangle(22,163,437,6),Visible=false,MarqueeAnimationSpeed=26};
+        Controls.Add(bar);
+        Link("使い方",20,188,()=>Open(Feed.Page+"#readme"));
+        sample=Link("サンプルを開く",97,188,()=>Launch(Manager.Example));
+        folder=Link("保存先",217,188,()=>Open(Manager.Root));
+        log=Link("ログ",284,188,()=>{string p=Path.Combine(Manager.Root,"manager.log");Open(File.Exists(p)?p:Manager.Root);});
+        options=new ContextMenuStrip{ShowImageMargin=false,Font=Font};
+        Item("デスクトップにショートカットを作成",()=>{
+            Manager.Shortcut();status.Text="ショートカットを作成しました。";
+        });
+        options.Items.Add(new ToolStripSeparator());
+        change=Item("公式 Zed に切り替え",()=>Start(Manager.State().tabs?"official":"tabs"));
+        previous=Item("前の版に戻す",()=>{
+            if(Confirm("前の版に戻し、自動更新を一時停止しますか？"))Start("rollback");
+        });
+        repair=Item("再インストール",()=>{
+            if(Confirm("設定と原稿を残して再インストールしますか？"))Start("repair");
+        });
+        options.Items.Add(new ToolStripSeparator());
+        Item("配布元を開く",()=>Open(Feed.Page+"/releases/latest"));
+        menu=ButtonAt("管理  ▾",364,180,95,34,ShowOptions);
+        AllowDrop=true;
+        DragEnter+=(o,e)=>{if(e.Data.GetDataPresent(DataFormats.FileDrop))e.Effect=DragDropEffects.Copy;};
+        DragDrop+=(o,e)=>Safe(()=>{
+            var files=(string[])e.Data.GetData(DataFormats.FileDrop);
+            if(files.Length!=1||Manager.State().current==null)throw new Exception("インストール後、ファイルかフォルダーを1つドロップしてください。");
+            Launch(files[0]);
+        });
+        Shown+=(o,e)=>Safe(()=>{scale=ClientSize.Width/480f;RefreshState();Manager.Auto();timer.Start();});
+        timer.Tick+=(o,e)=>{try{RefreshState();}catch(IOException){}catch(Exception ex){status.Text=ex.Message;timer.Stop();}};
+        FormClosed+=(o,e)=>{timer.Dispose();options.Dispose();};
+#if TEST
+        Shown+=(o,e)=>{
+            if(Environment.GetEnvironmentVariable("ZTM_CAPTURE")=="1")BeginInvoke(new Action(()=>{
+                using(var img=new Bitmap(Width,Height)){
+                    DrawToBitmap(img,new Rectangle(0,0,Width,Height));
+                    img.Save(Path.Combine(Manager.Root,"ui.png"));
+                }
+                Close();
+            }));
+        };
+#endif
+    }
+    void ShowOptions(){options.Show(menu,new Point(0,menu.Height));}
+    void RefreshState(){
+        bool done=job!=null&&job.HasExited;
+        bool busy=(job!=null&&!done)||Manager.Busy();
+        var s=Manager.State();
+        bool ready=s.current!=null;
+        var key=String.Join("|",ready?s.current.directory:"",busy,s.tabs,s.auto);
+        if(last!=key||done){
+            last=key;
+            title.Text=!ready?"インストール先":s.tabs?"Zed Typst   "+s.current.Version():"公式 Zed";
+            detail.Text=!ready?@"%LOCALAPPDATA%\ZedTypst":s.tabs?"プレビュー    F8  /  Ctrl+K → V":"タブ版の更新を停止中";
+            primary.Text=!ready?(busy?"処理中…":"インストール"):"起動";
+            primary.Enabled=ready||!busy;
+            setting=true;follow.Checked=s.auto;setting=false;
+            follow.Enabled=update.Enabled=repair.Enabled=s.tabs&&!busy;
+            update.Visible=follow.Visible=menu.Visible=folder.Visible=ready;
+            sample.Visible=ready&&s.tabs;
+            change.Text=s.tabs?"公式 Zed に切り替え":"タブ版に切り替え";
+            change.Enabled=!busy&&(!s.tabs||Manager.Official!=null);
+            previous.Enabled=!busy&&s.previous!=null;
+            log.Left=(int)((ready?284:97)*scale);
+            ClientSize=new Size(ClientSize.Width,(int)((ready?229:167)*scale));
+            status.Top=(int)((ready?119:70)*scale);
+            bar.Top=(int)((ready?163:116)*scale);
+            foreach(Control c in Controls)if(c is LinkLabel)c.Top=(int)((ready?188:132)*scale);
+        }
+        if(waiting||busy||done||status.Text==""){
+            var n=Manager.Status();
+            status.Text=n!=null?n.text:busy?"確認中…":ready?"":"ダウンロード   約 144 MB";
+            bar.Visible=busy;
+            if(busy){
+                bool known=n!=null&&n.percent>=4&&n.percent<100;
+                bar.Style=known?ProgressBarStyle.Continuous:ProgressBarStyle.Marquee;
+                if(known)bar.Value=n.percent;
+            }
+        }
+        waiting=busy;
+        if(done){job.Dispose();job=null;}
+    }
+}

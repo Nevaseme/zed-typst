@@ -1,0 +1,71 @@
+"""Assemble the Windows package and the separate, corresponding source downloads."""
+from pathlib import Path
+import argparse, hashlib, json, os, re, shutil, tarfile, zipfile
+
+root=Path(__file__).resolve().parents[1]
+parser=argparse.ArgumentParser()
+parser.add_argument("--tag",required=True)
+parser.add_argument("--builder",required=True)
+args=parser.parse_args()
+def require(value,msg):
+    if not value: raise ValueError(msg)
+def sha(p):
+    with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+
+core=root/"out/core"
+dest=root/"out/release"
+dest.mkdir(parents=True,exist_ok=False)
+tools=root/".build/runtime"
+build=json.loads((core/"BUILD.json").read_text(encoding="utf-8-sig"))
+ver=build["version"]
+require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",ver),"Version format")
+require(re.fullmatch("v"+re.escape(ver)+r"-r[1-9][0-9]{0,16}",args.tag),"Tag and version mismatch")
+require(re.fullmatch("[0-9a-f]{40}",build["commit"]) and re.fullmatch("[0-9a-f]{40}",args.builder),"Commit format")
+require(sha(tools/"typst.tar.gz")=="39c313ea23b3bf32e9c2222837dbd65845a14423e6dfcc79d37bb460787a3031","Extension checksum")
+require(sha(tools/"tinymist.zip")=="be57e4a5776ebebc231e9562f67454bf65f77633f5c29951e9c4dba9a83a99d1","Tinymist archive checksum")
+require(sha(tools/"tinymist.exe")=="8fd27b8f5eecf4de796d7c79bf49f53178c2e3a50d9d8d7d30641fe0a3b08b4d","Tinymist checksum")
+files={}
+def add(name,p):
+    require(name not in files and p.is_file() and not p.is_symlink(),"Missing or duplicate "+name)
+    require(all(re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9._-]*",x) for x in name.split("/")),name)
+    files[name]=p
+for f in ("app/Zed.exe","app/bin/zed.exe","app/x64/OpenConsole.exe","app/conpty.dll",
+           "licenses/DEPENDENCIES-NOTICE.txt","licenses/LICENSE-GPL","licenses/LICENSE-APACHE",
+           "licenses/dependency-notices.zip","licenses/RUST-PACKAGES.tsv"):
+    if f.endswith('DEPENDENCIES-NOTICE.txt'):add(f,root/f)
+    else:add(f,core/f)
+if (core/"app/WebView2Loader.dll").exists():add("app/WebView2Loader.dll",core/"app/WebView2Loader.dll")
+for f in ("conpty-LICENSE.txt","conpty-NOTICE.md.txt","tinymist-LICENSE.txt","tree-sitter-typst-LICENSE.txt","typst-zed-LICENSE.txt"):
+    add("licenses/"+f,root/"licenses"/f)
+manager="Zed-Typst-Manager.exe"
+shutil.copyfile(root/"out"/manager,dest/manager)
+add(manager,dest/manager)
+for f in ("example.typ","typst-index.inc"):add(f,root/"manager"/f)
+add("runtime/tinymist.exe",tools/"tinymist.exe")
+with tarfile.open(tools/"typst.tar.gz") as archive:
+    for m in archive:
+        if m.isdir():continue
+        name=m.name.removeprefix("./")
+        require(m.isfile() and all(re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9._-]*",part) for part in name.split("/")),"Extension path")
+        p=tools/"typst"/name
+        p.parent.mkdir(parents=True,exist_ok=True)
+        p.write_bytes(archive.extractfile(m).read())
+        add("runtime/typst/"+name,p)
+for fn in ("editor-sources.zip","dependency-sources.zip"):
+    with zipfile.ZipFile(core/fn) as z:
+        require(z.testzip() is None,"Damaged "+fn)
+        if fn.startswith("editor"):
+            require(hashlib.sha256(z.read("editor/Cargo.lock")).hexdigest()==build["cargoLockSha256"],"Lock mismatch")
+            for name in ["editor/crates/zed/src/typst_preview.rs","editor/crates/zed/src/typst_zoom.js"]:
+                require(name in z.namelist(),"Missing preview source")
+    shutil.copyfile(core/fn,dest/fn)
+build.update(tag=args.tag,builderCommit=args.builder,runtime={"tinymist":"0.15.14","typst":"0.2.2"})
+(dest/"BUILD.json").write_text(json.dumps(build,indent=2)+"\n",encoding="utf-8")
+manifest={"version":ver,"tag":args.tag,"commit":build["commit"],"protocol":1,
+          "files":{name:sha(p) for name,p in sorted(files.items())}}
+with zipfile.ZipFile(dest/"Zed-Typst-Windows-x64.zip","w",compression=zipfile.ZIP_DEFLATED,compresslevel=6) as z:
+    for name,p in sorted(files.items()):z.write(p,name,compress_type=zipfile.ZIP_STORED if name.endswith(".zip") else zipfile.ZIP_DEFLATED)
+    z.writestr("package.json",json.dumps(manifest,indent=2))
+digest="".join(sha(p)+"  "+p.name+"\n" for p in sorted(dest.glob("*")) if p.is_file() and p.name!="SHA256SUMS.txt")
+(dest/"SHA256SUMS.txt").write_text(digest,encoding="ascii")
+print(digest)
