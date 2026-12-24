@@ -112,6 +112,8 @@ jobs:
           set -euo pipefail
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+$ ]]
           version=$(jq -r .version BUILD.json)
+          manager=$(jq -er .managerVersion BUILD.json)
+          [[ "$manager" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$TAG" == "v$version-r$GITHUB_RUN_ID" ]]
           upstream=$(gh api repos/zed-industries/zed/commits/v"$version" --jq .sha)
           [[ "$upstream" == "$(jq -r .commit BUILD.json)" ]]
@@ -134,7 +136,7 @@ jobs:
           対応ソースは editor-sources.zip、dependency-sources.zip とこのタグのソースに収録しています。GPL-3.0-or-later および同梱の第三者ライセンスが適用されます。
           NOTES
           echo "[エディタのビルド手順](https://github.com/$GH_REPO/tree/$(jq -r .builderCommit BUILD.json)/builder)" >> "$RUNNER_TEMP/notes.md"
-          gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Zed Typst $version · Windows x64" --notes-file "$RUNNER_TEMP/notes.md" "${assets[@]}"
+          gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Zed Typst Manager $manager · Zed 本体 $version" --notes-file "$RUNNER_TEMP/notes.md" "${assets[@]}"
           id=$(gh api "repos/$GH_REPO/releases?per_page=100" | jq -er --arg tag "$TAG" '.[] | select(.tag_name==$tag and .draft==true) | .id')
           [[ "$id" =~ ^[0-9]+$ ]]
           gh api "repos/$GH_REPO/releases/$id" > "$RUNNER_TEMP/remote.json"

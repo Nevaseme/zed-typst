@@ -6,6 +6,7 @@ root=Path(__file__).resolve().parents[1]
 parser=argparse.ArgumentParser()
 parser.add_argument("--tag",required=True)
 parser.add_argument("--builder",required=True)
+parser.add_argument("--manager-version",required=True)
 args=parser.parse_args()
 def require(value,msg):
     if not value: raise ValueError(msg)
@@ -59,7 +60,9 @@ for fn in ("editor-sources.zip","dependency-sources.zip"):
             for name in ["editor/crates/zed/src/typst_preview.rs","editor/crates/zed/src/typst_zoom.js"]:
                 require(name in z.namelist(),"Missing preview source")
     shutil.copyfile(core/fn,dest/fn)
-build.update(tag=args.tag,builderCommit=args.builder,runtime={"tinymist":"0.15.14","typst":"0.2.2"})
+require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",args.manager_version),"Manager version format")
+build.update(tag=args.tag,builderCommit=args.builder,managerVersion=args.manager_version,
+             runtime={"tinymist":"0.15.14","typst":"0.2.2"})
 (dest/"BUILD.json").write_text(json.dumps(build,indent=2)+"\n",encoding="utf-8")
 manifest={"version":ver,"tag":args.tag,"commit":build["commit"],"protocol":1,
           "files":{name:sha(p) for name,p in sorted(files.items())}}

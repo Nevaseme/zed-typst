@@ -6,9 +6,11 @@ $root=Split-Path $PSScriptRoot
 $stage=New-Item -ItemType Directory -Force "$root\.build\manager"
 $out=New-Item -ItemType Directory -Force "$root\out"
 $exe=if($Test){"$stage\Manager.test.exe"}else{"$out\Zed-Typst-Manager.exe"}
-& "$PSScriptRoot\DrawIcon.ps1" -IconPath "$stage\manager.ico" -PngPath "$stage\manager.png"
+& "$PSScriptRoot\DrawIcon.ps1" -IconPath "$stage\manager.ico" -PngPath "$stage\manager.png" -ManagerIcon
+& "$PSScriptRoot\DrawIcon.ps1" -IconPath "$stage\editor.ico" -PngPath "$stage\editor.png"
 $compiler="$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 $opts=@('/nologo','/platform:x64','/target:winexe','/optimize+','/codepage:65001',"/out:$exe","/win32icon:$stage\manager.ico")
+$opts+="/resource:$stage\editor.ico,editor.ico"
 foreach($assembly in 'System.Windows.Forms','System.Drawing','System.Web.Extensions','Microsoft.CSharp','System.Net.Http','System.IO.Compression','System.IO.Compression.FileSystem'){
     $opts+="/reference:$assembly.dll"
 }

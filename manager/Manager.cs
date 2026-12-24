@@ -12,7 +12,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Zed Typst Manager")]
 [assembly: AssemblyProduct("Zed Typst")]
-[assembly: AssemblyVersion("2.0.2.0")]
+[assembly: AssemblyVersion("2.0.3.0")]
 // csc.exe does not emit this attribute automatically. Let Windows negotiate TLS.
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
@@ -40,8 +40,10 @@ internal sealed class Selection {
 internal sealed class Note {
     public string text {get;set;}
     public int percent {get;set;}
+    public bool error {get;set;}
 }
 internal static class Manager {
+    internal static readonly string AppVersion=typeof(Manager).Assembly.GetName().Version.ToString(3);
     static readonly string local=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
 #if TEST
     internal static readonly string Root=Environment.GetEnvironmentVariable("ZTM_TEST_ROOT");
@@ -82,9 +84,9 @@ internal static class Manager {
         if(s.previous!=null)s.previous.PathName();
         return s;
     }
-    internal static void Progress(string text,int percent=0){
+    internal static void Progress(string text,int percent=0,bool error=false){
         // A locked status file must not interrupt installation or undo a successful activation.
-        try{Save("progress.json",new Note{text=text,percent=percent});}
+        try{Save("progress.json",new Note{text=text,percent=percent,error=error});}
         catch(IOException){if(percent==100)WriteLog(text);}
         catch(UnauthorizedAccessException){if(percent==100)WriteLog(text);}
     }
@@ -117,9 +119,9 @@ internal static class Manager {
     internal static void Launch(string path,bool onlyOfficial=false){
         var state=State();
         bool tabs=state.tabs&&!onlyOfficial;
-        if(tabs&&state.current==null)throw new Exception("タブ版を先にインストールしてください。");
+        if(tabs&&state.current==null)throw new Exception("Zed Typst をインストールしてください。");
         string file=tabs?Path.Combine(state.current.PathName(),Feed.Editor):Official;
-        if(!File.Exists(file))throw new FileNotFoundException(tabs?"「管理」から再インストールしてください。":"公式 Zed が見つかりません。");
+        if(!File.Exists(file))throw new FileNotFoundException(tabs?"「その他」から再インストールしてください。":"公式 Zed が見つかりません。");
         var start=new ProcessStartInfo(file){UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(file)};
         start.EnvironmentVariables.Remove("ZED_FORCE_CLI_MODE");
         if(tabs){
@@ -220,6 +222,13 @@ internal static class Manager {
             if(!Directory.EnumerateFileSystemEntries(dir).Any())Directory.Delete(dir);
         }catch(Exception){WriteLog("A previous version is still in use. Kept "+slot.directory);}
     }
+    internal static string UpdateMessage(string before,string after,string nextManager){
+        bool editor=before!=after,manager=nextManager!=AppVersion;
+        if(editor&&manager)return "Zed 本体 "+after+" と Manager "+nextManager+" に更新しました。";
+        if(manager)return "Manager を "+nextManager+" に更新しました。開き直すと反映されます。";
+        if(editor)return "次のエディタ起動から Zed 本体 "+after+" を使用します。";
+        return "Zed Typst の更新が完了しました。";
+    }
     static void Update(Selection s,string cmd) {
         if(cmd=="auto"&&!Due(s))return;
         if(cmd=="auto")File.WriteAllText(Path.Combine(Root,"checked"),"");
@@ -230,7 +239,7 @@ internal static class Manager {
         if(s.current!=null){
             if(s.current.tag==release.tag_name&&cmd!="repair"){
                 File.WriteAllText(Path.Combine(Root,"checked"),"");
-                Progress("最新版です。",100);return;
+                Progress("エディタと Manager は最新版です。",100);return;
             }
             if(new Version(m.Groups[1].Value)<new Version(s.current.Version())||
                 (s.current.tag!=release.tag_name&&long.Parse(m.Groups[2].Value)<=s.current.Revision()))
@@ -240,12 +249,13 @@ internal static class Manager {
         var dir=Path.Combine(Root,"versions",slotId);
         var archive=Path.Combine(Root,"download-"+slotId+".tmp");
         try{
-            Progress(m.Groups[1].Value+" をダウンロード中…",4);
+            Progress("Zed Typst をダウンロード中…",4);
             Feed.Download(asset,archive);
             if(Directory.Exists(dir))throw new IOException("同じ保存先が存在します。");
             var p=Feed.Extract(archive,dir,release);
-            Progress("起動を確認中…",97);
+            Progress("エディタを確認中…",97);
             CheckEditor(dir);
+            string nextManager=AssemblyName.GetAssemblyName(Path.Combine(dir,Feed.Program)).Version.ToString(3);
             Prepare(dir,p);
             var old=s.previous;
             s.previous=s.current;
@@ -253,7 +263,9 @@ internal static class Manager {
             if(cmd=="install")s.tabs=true;
             Save("state.json",s);
             File.WriteAllText(Path.Combine(Root,"checked"),"");
-            Progress(s.previous==null?"インストール完了":cmd=="repair"?"再インストール完了":"更新完了　次回起動から "+p.version,100);
+            Progress(s.previous==null?"エディタをインストールしました。":
+                cmd=="repair"?"再インストールが完了しました。":
+                UpdateMessage(s.previous.Version(),p.version,nextManager),100);
             WriteLog("Activated "+p.tag+" "+asset.digest);
             Retire(old);
         }finally{if(File.Exists(archive))File.Delete(archive);}
@@ -272,8 +284,8 @@ internal static class Manager {
                     if(Official==null)throw new FileNotFoundException("公式 Zed が見つかりません。");
                     s.tabs=false;Save("state.json",s);Progress("公式 Zed に切り替えました。");break;
                 case "tabs":
-                    if(s.current==null)throw new Exception("タブ版が未導入です。");
-                    ValidateSlot(s.current);s.tabs=true;Save("state.json",s);Progress("タブ版に切り替えました。");break;
+                    if(s.current==null)throw new Exception("Zed Typst が未インストールです。");
+                    ValidateSlot(s.current);s.tabs=true;Save("state.json",s);Progress("Zed Typst に切り替えました。");break;
                 case "rollback":
                     if(s.previous==null)throw new Exception("前の版がありません。");
                     Progress("前の版を確認中…",30);
@@ -290,6 +302,12 @@ internal static class Manager {
         if(File.Exists(linkPath))throw new IOException("同名のショートカットが既にあります。");
         dynamic sh=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
         dynamic link=sh.CreateShortcut(linkPath);
+        string icon=Path.Combine(Root,"editor.ico");
+        if(!File.Exists(icon)){
+            using(var source=typeof(Manager).Assembly.GetManifestResourceStream("editor.ico"))
+            using(var file=new FileStream(icon,FileMode.CreateNew,FileAccess.Write))source.CopyTo(file);
+        }
+        link.IconLocation=icon+",0";link.Description="エディタを直接起動";
         link.TargetPath=Path.Combine(Root,Feed.Program);link.Arguments="--launch";link.WorkingDirectory=Root;link.Save();
     }
     [STAThread]
@@ -330,7 +348,7 @@ internal static class Manager {
         }catch(Exception e){
             string message=e.GetBaseException().Message;
             if(worker){
-                try{Progress(message);WriteLog(flag+" "+message);}catch(Exception){}
+                try{Progress(message,error:true);WriteLog(flag+" "+message);}catch(Exception){}
             }else MessageBox.Show(message,"Zed Typst Manager",MessageBoxButtons.OK,MessageBoxIcon.Warning);
             return 1;
         }
