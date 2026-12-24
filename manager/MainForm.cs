@@ -97,11 +97,17 @@ internal sealed class MainForm:Form {
             if(files.Length!=1||Manager.State().current==null)throw new Exception("インストール後、ファイルかフォルダーを1つドロップしてください。");
             Launch(files[0]);
         });
-        Shown+=(o,e)=>Safe(()=>{scale=ClientSize.Width/480f;RefreshState();Manager.Auto();timer.Start();});
+        Shown+=(o,e)=>Safe(()=>{
+            scale=CurrentAutoScaleDimensions.Width/96f;
+            MinimumSize=SizeFromClientSize(new Size((int)(480*scale),(int)(167*scale)));
+            RefreshState();Manager.Auto();timer.Start();
+        });
         timer.Tick+=(o,e)=>{try{RefreshState();}catch(IOException){}catch(Exception ex){status.Text=ex.Message;timer.Stop();}};
         FormClosed+=(o,e)=>{timer.Dispose();options.Dispose();};
 #if TEST
         Shown+=(o,e)=>{
+            string installed=Environment.GetEnvironmentVariable("ZTM_LAYOUT_STATE");
+            if(!String.IsNullOrEmpty(installed))BeginInvoke(new Action(()=>CheckRestore(installed)));
             if(Environment.GetEnvironmentVariable("ZTM_CAPTURE")=="1")BeginInvoke(new Action(()=>{
                 using(var img=new Bitmap(Width,Height)){
                     DrawToBitmap(img,new Rectangle(0,0,Width,Height));
@@ -112,14 +118,43 @@ internal sealed class MainForm:Form {
         };
 #endif
     }
+#if TEST
+    // In an empty test profile, simulate the install worker finishing while minimized.
+    void CheckRestore(string installed){
+        timer.Stop();
+        try{
+            Size before=ClientSize;
+            if(menu.Visible||primary.Right>before.Width)throw new Exception("Install layout");
+            WindowState=FormWindowState.Minimized;
+            Size minimized=ClientSize;
+            File.Copy(installed,Path.Combine(Manager.Root,"state.json"));
+            RefreshState();
+            WindowState=FormWindowState.Normal;
+            RefreshState();
+            File.WriteAllText(Path.Combine(Manager.Root,"layout.txt"),
+                String.Format("before={0} minimized={1} restored={2} buttonRight={3} menuBottom={4}",
+                    before,minimized,ClientSize,primary.Right,menu.Bottom));
+            if(!menu.Visible||!primary.Visible||!update.Visible||ClientSize.Width!=before.Width)
+                throw new Exception("Installed layout after restore");
+            foreach(Control c in Controls)
+                if(c.Visible&&!ClientRectangle.Contains(c.Bounds))throw new Exception("Clipped control: "+c.Text);
+            File.WriteAllText(Path.Combine(Manager.Root,"layout.ok"),"pass");
+        }catch(Exception ex){File.WriteAllText(Path.Combine(Manager.Root,"layout-error.txt"),ex.Message);}
+        if(Environment.GetEnvironmentVariable("ZTM_CAPTURE")!="1")Close();
+    }
+#endif
     void ShowOptions(){options.Show(menu,new Point(0,menu.Height));}
     void RefreshState(){
+        // A minimized window has a zero client area. Leave its restore bounds
+        // and pending worker result untouched until the next visible tick.
+        if(WindowState==FormWindowState.Minimized)return;
         bool done=job!=null&&job.HasExited;
         bool busy=(job!=null&&!done)||Manager.Busy();
         var s=Manager.State();
         bool ready=s.current!=null;
         var key=String.Join("|",ready?s.current.directory:"",busy,s.tabs,s.auto);
-        if(last!=key||done){
+        bool changed=last!=key;
+        if(changed||done){
             last=key;
             title.Text=!ready?"インストール先":s.tabs?"Zed Typst   "+s.current.Version():"公式 Zed";
             detail.Text=!ready?@"%LOCALAPPDATA%\ZedTypst":s.tabs?"プレビュー    F8  /  Ctrl+K → V":"タブ版の更新を停止中";
@@ -133,12 +168,12 @@ internal sealed class MainForm:Form {
             change.Enabled=!busy&&(!s.tabs||Manager.Official!=null);
             previous.Enabled=!busy&&s.previous!=null;
             log.Left=(int)((ready?284:97)*scale);
-            ClientSize=new Size(ClientSize.Width,(int)((ready?229:167)*scale));
+            ClientSize=new Size((int)(480*scale),(int)((ready?229:167)*scale));
             status.Top=(int)((ready?119:70)*scale);
             bar.Top=(int)((ready?163:116)*scale);
             foreach(Control c in Controls)if(c is LinkLabel)c.Top=(int)((ready?188:132)*scale);
         }
-        if(waiting||busy||done||status.Text==""){
+        if(changed||waiting||busy||done||status.Text==""){
             var n=Manager.Status();
             status.Text=n!=null?n.text:busy?"確認中…":ready?"":"ダウンロード   約 144 MB";
             bar.Visible=busy;

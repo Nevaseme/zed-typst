@@ -87,3 +87,15 @@ if(Test-Path -LiteralPath "$env:LOCALAPPDATA\Programs\Zed\Zed.exe"){
     if(!(Read-State).tabs){throw 'Return to tabs failed'}
 }
 Write-Output 'PASS immutable metadata, download validation, atomic activation, auto-update, settings, rollback'
+
+# Exercise a real window, with a separate empty profile and no network access.
+$env:ZTM_LAYOUT_STATE="$env:ZTM_TEST_ROOT\state.json"
+$env:ZTM_TEST_ROOT=(New-Item -ItemType Directory -Path "$test\layout").FullName
+$env:ZTM_CAPTURE=$null
+$window=Start-Process -FilePath $exe -WindowStyle Hidden -PassThru
+if(!$window.WaitForExit(30000)){ $window.Kill(); throw 'Manager layout test timed out' }
+Get-Content "$env:ZTM_TEST_ROOT\layout*.txt"
+if($window.ExitCode -ne 0 -or !(Test-Path -LiteralPath "$env:ZTM_TEST_ROOT\layout.ok")){
+    throw 'Manager clipped controls after restore'
+}
+Write-Output 'PASS install while minimized and restore'
