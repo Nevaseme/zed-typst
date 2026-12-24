@@ -75,6 +75,11 @@ jobs:
           $tag="v$($info.version)-r$env:GITHUB_RUN_ID"
           ./builder/Package.ps1 -Tag $tag -Builder $env:BUILDER_COMMIT
           "tag=$tag" >> $env:GITHUB_OUTPUT
+      - name: Check public HTTPS feed using the packaged Manager
+        shell: pwsh
+        run: |
+          $p=Start-Process -FilePath ./out/release/Zed-Typst-Manager.exe -ArgumentList '--check-feed' -WindowStyle Hidden -PassThru -Wait -RedirectStandardError feed-error.txt
+          if($p.ExitCode -ne 0){Get-Content feed-error.txt;throw 'Manager cannot verify the public release feed'}
       - name: Verify installation, validation failures and rollback
         shell: pwsh
         run: ./tests/Install.ps1

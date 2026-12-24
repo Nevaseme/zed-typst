@@ -12,7 +12,9 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Zed Typst Manager")]
 [assembly: AssemblyProduct("Zed Typst")]
-[assembly: AssemblyVersion("2.0.0.0")]
+[assembly: AssemblyVersion("2.0.1.0")]
+// csc.exe does not emit this attribute automatically. Let Windows negotiate TLS.
+[assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
 internal sealed class Slot {
     public string tag {get;set;}
@@ -293,6 +295,11 @@ internal static class Manager {
     [STAThread]
     static int Main(string[] args){
         var flag=args.Length>0?args[0]:"";
+        // CI runs the actual release binary against the public feed without installing.
+        if(flag=="--check-feed"){
+            try{Feed.Validate(Feed.Latest());return 0;}
+            catch(Exception e){Console.Error.WriteLine(e.GetBaseException().Message);return 1;}
+        }
         bool worker=flag.StartsWith("--")&&Commands.Contains(flag.Substring(2));
         try{
             Directory.CreateDirectory(Root);
