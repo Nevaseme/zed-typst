@@ -1,0 +1,673 @@
+use std::{
+    cell::Cell,
+    path::PathBuf,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context as _, Result, ensure};
+use editor::{Editor, EditorEvent};
+use gpui::{
+    App, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable, Pixels, Subscription, Task,
+    WeakEntity, Window, actions, canvas,
+};
+use language::Buffer;
+use lsp::{LanguageServer, LanguageServerName};
+use project::Project;
+use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
+use serde_json::{Value, json};
+use ui::prelude::*;
+use util::ResultExt as _;
+use workspace::{Workspace, item::Item};
+use wry::{MemoryUsageLevel, WebViewExtWindows};
+
+actions!(
+    typst,
+    [
+        /// Open a live Tinymist preview alongside the current Typst source.
+        OpenPreviewToTheSide,
+        /// Toggle source cursor tracking in this workspace's Typst preview.
+        TogglePreviewSync,
+        /// Start a fresh preview using the current Tinymist server.
+        RefreshPreview
+    ]
+);
+
+pub fn init(cx: &mut App) {
+    cx.observe_new(|workspace: &mut Workspace, window, _cx| {
+        if window.is_none() {
+            return;
+        }
+        workspace.register_action(|ws, _: &OpenPreviewToTheSide, window, cx| {
+            if let Some(editor) = ws
+                .item_for_action(window, cx)
+                .and_then(|item| item.act_as::<Editor>(cx))
+            {
+                open(ws, editor, window, cx);
+            }
+        });
+        workspace.register_action(|ws, _: &TogglePreviewSync, _, cx| {
+            let existing = ws.items_of_type::<Preview>(cx).next();
+            if let Some(view) = existing {
+                view.update(cx, |this, cx| this.toggle(cx));
+            }
+        });
+        workspace.register_action(|ws, _: &RefreshPreview, window, cx| {
+            let existing = ws.items_of_type::<Preview>(cx).next();
+            if let Some(view) = existing {
+                view.update(cx, |this, cx| this.restart(window, cx));
+            }
+        });
+    })
+    .detach();
+}
+
+fn path_of(buffer: &Entity<Buffer>, cx: &App) -> Option<PathBuf> {
+    let path = buffer.read(cx).file()?.as_local()?.abs_path(cx);
+    path.extension()?
+        .eq_ignore_ascii_case("typ")
+        .then_some(path)
+}
+
+fn source(editor: &Entity<Editor>, cx: &App) -> Option<Entity<Buffer>> {
+    let buffer = editor.read(cx).buffer().read(cx).as_singleton()?;
+    path_of(&buffer, cx)?;
+    Some(buffer)
+}
+
+pub fn is_typst(editor: &Entity<Editor>, cx: &App) -> bool {
+    source(editor, cx).is_some()
+}
+
+pub fn open(
+    ws: &mut Workspace,
+    editor: Entity<Editor>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(root) = source(&editor, cx) else {
+        return;
+    };
+    let preview = ws.items_of_type::<Preview>(cx).next();
+    if let Some(preview) = preview {
+        preview.update(cx, |this, cx| {
+            this.watch(&editor, cx);
+            if this.root != root || this.failed {
+                this.root = root;
+                this.restart(window, cx);
+            } else {
+                this.schedule_sync(cx);
+            }
+        });
+        ws.activate_item(&preview, false, false, window, cx);
+        window.focus(&editor.focus_handle(cx), cx);
+        return;
+    }
+    let Some(origin) = ws.pane_for_item_id(editor.entity_id()) else {
+        return;
+    };
+    let pane = ws.adjacent_pane_of(&origin, window, cx);
+    let workspace = cx.entity();
+    let project = ws.project().clone();
+    let view = cx.new(|cx| Preview::new(workspace, project, root, editor.clone(), window, cx));
+    pane.update(cx, |pane, cx| {
+        pane.add_item(Box::new(view), false, false, None, window, cx)
+    });
+    // Creating a split focuses its new pane. Keep typing and LSP showDocument
+    // in the original pane so jumping to an include keeps the preview visible.
+    cx.defer_in(window, move |_, window, cx| {
+        window.focus(&editor.focus_handle(cx), cx);
+    });
+}
+
+async fn command(
+    server: &LanguageServer,
+    name: &str,
+    arguments: Vec<Value>,
+) -> Result<Option<Value>> {
+    server
+        .request::<lsp::request::ExecuteCommand>(
+            lsp::ExecuteCommandParams {
+                command: name.to_owned(),
+                arguments,
+                ..Default::default()
+            },
+            Duration::from_secs(15),
+        )
+        .await
+        .into_response()
+}
+
+#[derive(Clone)]
+struct Session {
+    server: Arc<LanguageServer>,
+    id: String,
+}
+
+impl Session {
+    async fn start(&self, path: PathBuf) -> Result<u16> {
+        let result = command(
+            &self.server,
+            "tinymist.doStartPreview",
+            vec![json!([
+                "--task-id",
+                self.id,
+                "--data-plane-host",
+                "127.0.0.1:0",
+                "--partial-rendering",
+                "true",
+                path
+            ])],
+        )
+        .await?
+        .context("Tinymist returned no preview address")?;
+        let port = result["staticServerPort"]
+            .as_u64()
+            .or_else(|| result["dataPlanePort"].as_u64())
+            .and_then(|n| u16::try_from(n).ok())
+            .context("Invalid Tinymist preview address")?;
+        ensure!(port != 0, "Missing Tinymist preview port");
+        Ok(port)
+    }
+
+    fn stop(self, cx: &mut App) {
+        cx.spawn(async move |_| {
+            command(&self.server, "tinymist.doKillPreview", vec![json!(self.id)])
+                .await
+                .log_err();
+        })
+        .detach();
+    }
+
+    async fn scroll(&self, path: &PathBuf, pos: lsp::Position) {
+        command(
+            &self.server,
+            "tinymist.scrollPreview",
+            vec![
+                json!(self.id),
+                json!({
+                    "event": "panelScrollTo", "filepath": path, "line": pos.line, "character": pos.character
+                }),
+            ],
+        )
+        .await
+        .log_err();
+    }
+}
+
+// Wry borrows a live HWND only for synchronous child creation on the UI thread.
+struct Parent(RawWindowHandle);
+impl HasWindowHandle for Parent {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        // SAFETY: The handle comes directly from the owning GPUI window. No
+        // suspension or thread change occurs between lookup and construction.
+        Ok(unsafe { WindowHandle::borrow_raw(self.0) })
+    }
+}
+
+struct Surface {
+    view: wry::WebView,
+    bounds: Cell<Option<Bounds<Pixels>>>,
+    clicked: Rc<Cell<Option<Instant>>>,
+}
+
+impl Surface {
+    fn new(handle: RawWindowHandle, port: u16, ready: Arc<AtomicBool>) -> Result<Self> {
+        let url = format!("http://127.0.0.1:{port}/");
+        let allowed = url.clone();
+        let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Missing LOCALAPPDATA")?)
+            .join("ZedTypstLive")
+            .join("WebView2");
+        std::fs::create_dir_all(&dir)?;
+        let mut context = wry::WebContext::new(Some(dir));
+        let clicked = Rc::new(Cell::new(None));
+        let click_time = clicked.clone();
+        let view = wry::WebViewBuilder::new_with_web_context(&mut context)
+            .with_visible(false)
+            .with_focused(false)
+            .with_devtools(false)
+            .with_clipboard(false)
+            .with_hotkeys_zoom(false)
+            .with_initialization_script(
+                r#"
+                document.addEventListener("pointerdown", event => {
+                    if (event.isTrusted && event.button === 0) window.ipc.postMessage("pointer");
+                }, true);
+                document.addEventListener("DOMContentLoaded", () => {
+                    const observer = new MutationObserver(check);
+                    function check() {
+                        if (document.querySelector(".typst-page canvas, .typst-page svg, .tsel")) {
+                            observer.disconnect();
+                            window.ipc.postMessage("rendered");
+                        }
+                    }
+                    observer.observe(document.body, { childList: true, subtree: true });
+                    check();
+                    setTimeout(() => observer.disconnect(), 15000);
+                }, {once: true});
+            "#,
+            )
+            .with_ipc_handler(move |request| {
+                if request.body() == "rendered" {
+                    ready.store(true, Ordering::Release);
+                } else if request.body() == "pointer" {
+                    click_time.set(Some(Instant::now()));
+                }
+            })
+            .with_navigation_handler(move |target| target == allowed || target == "about:blank")
+            .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+            .with_download_started_handler(|_, _| false)
+            .with_url(url)
+            .build_as_child(&Parent(handle))?;
+        Ok(Self {
+            view,
+            clicked,
+            bounds: Cell::new(None),
+        })
+    }
+
+    fn hide(&self) {
+        if self.bounds.take().is_some() {
+            self.view.set_visible(false).log_err();
+            self.view
+                .set_memory_usage_level(MemoryUsageLevel::Low)
+                .log_err();
+        }
+    }
+
+    fn place(&self, bounds: Bounds<Pixels>) {
+        if self.bounds.get() == Some(bounds) {
+            return;
+        }
+        if bounds.size.width <= px(1.) || bounds.size.height <= px(1.) {
+            self.hide();
+            return;
+        }
+        let num = |value: Pixels| f64::from(f32::from(value));
+        let rect = wry::Rect {
+            position: wry::dpi::LogicalPosition::new(num(bounds.origin.x), num(bounds.origin.y))
+                .into(),
+            size: wry::dpi::LogicalSize::new(num(bounds.size.width), num(bounds.size.height))
+                .into(),
+        };
+        if self.view.set_bounds(rect).log_err().is_some()
+            && self.bounds.replace(Some(bounds)).is_none()
+        {
+            self.view
+                .set_memory_usage_level(MemoryUsageLevel::Normal)
+                .log_err();
+            self.view.set_visible(true).log_err();
+        }
+    }
+}
+
+struct Preview {
+    focus: FocusHandle,
+    root: Entity<Buffer>,
+    project: Entity<Project>,
+    workspace: WeakEntity<Workspace>,
+    editor: WeakEntity<Editor>,
+    selection: Option<Subscription>,
+    sync_task: Option<Task<()>>,
+    session: Option<Session>,
+    surface: Option<Rc<Surface>>,
+    generation: u64,
+    status: SharedString,
+    failed: bool,
+    follow: bool,
+    reverse_jump: Option<Instant>,
+}
+
+impl Preview {
+    fn new(
+        workspace: Entity<Workspace>,
+        project: Entity<Project>,
+        root: Entity<Buffer>,
+        editor: Entity<Editor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self {
+            focus: cx.focus_handle(),
+            root,
+            project: project.clone(),
+            workspace: workspace.downgrade(),
+            editor: editor.downgrade(),
+            selection: None,
+            sync_task: None,
+            session: None,
+            surface: None,
+            generation: 0,
+            status: "".into(),
+            failed: false,
+            follow: true,
+            reverse_jump: None,
+        };
+        this.watch(&editor, cx);
+        cx.subscribe(&workspace, |this, ws, event: &workspace::Event, cx| {
+            if matches!(event, workspace::Event::ActiveItemChanged)
+                // Avoid act_as here: when this preview itself becomes active,
+                // that fallback would re-borrow it inside its own event handler.
+                && let Some(editor) = ws.read(cx).active_item(cx).and_then(|item| item.downcast::<Editor>())
+                && editor.entity_id() != this.editor.entity_id()
+                && source(&editor, cx).is_some()
+            {
+                this.watch(&editor, cx);
+                this.schedule_sync(cx);
+            }
+        })
+        .detach();
+        cx.observe_in(&workspace, window, |this, ws, window, cx| {
+            if let Some(surface) = &this.surface {
+                if Self::covered(&ws, window, cx) {
+                    surface.hide();
+                } else if surface.bounds.get().is_none() {
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
+        cx.subscribe_in(
+            &project,
+            window,
+            |this, _, event: &project::Event, window, cx| match event {
+                project::Event::LanguageServerRemoved(id)
+                    if this
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.server.server_id() == *id) =>
+                {
+                    this.restart(window, cx);
+                }
+                project::Event::LanguageServerAdded(_, name, _)
+                    if this.failed && name == &LanguageServerName::new_static("tinymist") =>
+                {
+                    this.restart(window, cx);
+                }
+                project::Event::LanguageServerShowDocument(request) if request.take_focus => {
+                    if let Some(surface) = &this.surface
+                        && surface.bounds.get().is_some()
+                        && request.selection.is_some()
+                        && request.uri.as_str().ends_with(".typ")
+                        && surface
+                            .clicked
+                            .take()
+                            .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+                    {
+                        this.sync_task = None;
+                        this.reverse_jump = Some(Instant::now());
+                        surface.view.focus_parent().log_err();
+                        if let Some(editor) = this.editor.upgrade() {
+                            window.focus(&editor.focus_handle(cx), cx);
+                        }
+                    }
+                }
+                _ => {}
+            },
+        )
+        .detach();
+        cx.on_release(|this, cx| this.stop(cx)).detach();
+        this.restart(window, cx);
+        this
+    }
+
+    fn covered(ws: &Entity<Workspace>, window: &mut Window, cx: &mut App) -> bool {
+        ws.update(cx, |ws, cx| {
+            ws.zoomed_item().is_some() || ws.has_active_modal(window, cx)
+        })
+    }
+
+    fn watch(&mut self, editor: &Entity<Editor>, cx: &mut Context<Self>) {
+        log::debug!("Typst preview tracking editor {:?}", editor.entity_id());
+        self.editor = editor.downgrade();
+        self.selection = Some(cx.subscribe(editor, |this, _, event: &EditorEvent, cx| {
+            if matches!(event, EditorEvent::SelectionsChanged { .. }) {
+                this.schedule_sync(cx);
+            }
+        }));
+    }
+
+    fn schedule_sync(&mut self, cx: &mut Context<Self>) {
+        self.sync_task = None;
+        if self
+            .surface
+            .as_ref()
+            .is_none_or(|s| s.bounds.get().is_none())
+            || self
+                .reverse_jump
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(150))
+        {
+            return;
+        }
+        let Some(session) = self.session.clone().filter(|_| self.follow) else {
+            return;
+        };
+        self.sync_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(45))
+                .await;
+            let Some((path, pos)) = this
+                .update(cx, |this, cx| {
+                    let editor = this.editor.upgrade()?;
+                    let path = path_of(&source(&editor, cx)?, cx)?;
+                    let pos = editor.update(cx, |editor, cx| {
+                        let snapshot = editor.display_snapshot(cx);
+                        let point = editor.selections.newest(&snapshot).head();
+                        let buffer = snapshot.buffer_snapshot();
+                        // There is no source span at EOF. Use the preceding
+                        // visible character and preserve UTF-16 boundaries.
+                        if point == buffer.text_summary().lines_utf16() {
+                            let mut offset = buffer.len();
+                            for ch in buffer.reversed_chars_at(offset).take(128) {
+                                offset = offset - ch.len_utf8();
+                                if !ch.is_whitespace() {
+                                    return language::point_to_lsp(
+                                        buffer.offset_to_point_utf16(offset),
+                                    );
+                                }
+                            }
+                        }
+                        language::point_to_lsp(point)
+                    });
+                    Some((path, pos))
+                })
+                .ok()
+                .flatten()
+            else {
+                return;
+            };
+            session.scroll(&path, pos).await;
+        }));
+    }
+
+    fn stop(&mut self, cx: &mut App) {
+        self.sync_task = None;
+        if let Some(surface) = self.surface.take() {
+            surface.hide();
+        }
+        if let Some(session) = self.session.take() {
+            session.stop(cx);
+        }
+    }
+
+    fn lookup(&self, cx: &App) -> Option<(Arc<LanguageServer>, PathBuf)> {
+        let path = path_of(&self.root, cx)?;
+        let project = self.project.read(cx);
+        let id = project.language_server_id_for_name(
+            self.root.read(cx),
+            &LanguageServerName::new_static("tinymist"),
+            cx,
+        )?;
+        let server = project.lsp_store().read(cx).language_server_for_id(id)?;
+        Some((server, path))
+    }
+
+    fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.stop(cx);
+        self.failed = false;
+        self.status = "Starting Tinymist…".into();
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.generation = serial;
+        let owner = Window::window_handle(window);
+        cx.notify();
+        // Keep this request alive even if the tab closes, so any late successful
+        // response can still be paired with doKillPreview.
+        cx.spawn(async move |this, cx| {
+            let mut attempts = 0;
+            let (server, path) = loop {
+                let Ok(Some(result)) = this.update(cx, |this, cx| {
+                    (this.generation == serial).then(|| this.lookup(cx))
+                }) else { return };
+                if let Some(found) = result { break found }
+                attempts += 1;
+                if attempts >= 80 {
+                    this.update(cx, |this, cx| this.fail(serial,
+                        "Tinymist unavailable. Check the Typst extension and project trust, then retry.".into(), cx)).ok();
+                    return;
+                }
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+            };
+            let session = Session { server, id: format!("zed-{}-{serial}", std::process::id()) };
+            let ready = Arc::new(AtomicBool::new(false));
+            let result = session.start(path).await.and_then(|port| {
+                ensure!(this.update(cx, |this, _| this.generation == serial)?, "Preview closed");
+                // WebView2 pumps window messages. Release all GPUI borrows first.
+                let handle = owner.update(cx, |_, win, _| {
+                    HasWindowHandle::window_handle(win).ok().map(|h| h.as_raw())
+                })?.context("Window closed")?;
+                Surface::new(handle, port, ready.clone())
+            });
+            let installed = this.update(cx, |this, cx| {
+                if serial != this.generation { return false }
+                match result {
+                    Ok(surface) => {
+                        this.session = Some(session.clone());
+                        this.surface = Some(Rc::new(surface));
+                        cx.notify();
+                        true
+                    }
+                    Err(error) => {
+                        this.fail(serial, format!("Preview error: {error}").into(), cx);
+                        false
+                    }
+                }
+            }).unwrap_or(false);
+            if !installed {
+                cx.update(|cx| session.stop(cx));
+                return;
+            }
+            // Sending panelScrollTo before the first page renders loses the
+            // initial cursor location when opening a long manuscript.
+            for _ in 0..100 {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                if this.upgrade().is_none() { return }
+                if ready.load(Ordering::Acquire) { break }
+            }
+            this.update(cx, |this, cx| {
+                if this.generation == serial {
+                    this.schedule_sync(cx);
+                }
+            }).ok();
+        }).detach();
+    }
+
+    fn fail(&mut self, serial: u64, message: SharedString, cx: &mut Context<Self>) {
+        if serial == self.generation {
+            self.failed = true;
+            self.status = message;
+            cx.notify();
+        }
+    }
+
+    fn toggle(&mut self, cx: &mut Context<Self>) {
+        self.follow = !self.follow;
+        self.schedule_sync(cx);
+        cx.notify();
+    }
+
+    fn zoom(&self, direction: i32) {
+        if let Some(surface) = &self.surface {
+            let script = format!("{}({direction})", include_str!("typst_zoom.js"));
+            surface.view.evaluate_script(&script).log_err();
+        }
+    }
+}
+
+impl EventEmitter<()> for Preview {}
+impl Focusable for Preview {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+impl Item for Preview {
+    type Event = ();
+    fn tab_content_text(&self, _: usize, cx: &App) -> SharedString {
+        let path = path_of(&self.root, cx);
+        let name = path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("Typst");
+        format!("Preview · {name}").into()
+    }
+
+    fn deactivated(&mut self, _: &mut Window, _: &mut Context<Self>) {
+        log::debug!("Typst preview deactivated");
+        self.sync_task = None;
+        if let Some(surface) = &self.surface {
+            surface.hide()
+        }
+    }
+}
+
+impl Render for Preview {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut body = v_flex().size_full().track_focus(&self.focus).child(
+            h_flex()
+                .w_full()
+                .px_2()
+                .py_1()
+                .gap_1()
+                .child(
+                    Button::new(
+                        "follow",
+                        if self.follow {
+                            "Follow: On"
+                        } else {
+                            "Follow: Off"
+                        },
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle(cx))),
+                )
+                .child(Button::new("out", "−").on_click(cx.listener(|this, _, _, _| this.zoom(-1))))
+                .child(Button::new("in", "+").on_click(cx.listener(|this, _, _, _| this.zoom(1))))
+                .child(
+                    Button::new("refresh", if self.failed { "Retry" } else { "Refresh" })
+                        .on_click(cx.listener(|this, _, window, cx| this.restart(window, cx))),
+                ),
+        );
+        if let Some(surface) = self.surface.clone() {
+            if self
+                .workspace
+                .upgrade()
+                .is_some_and(|ws| Self::covered(&ws, window, cx))
+            {
+                surface.hide();
+            } else {
+                body = body.child(
+                    canvas(|_, _, _| (), move |bounds, _, _, _| surface.place(bounds))
+                        .flex_1()
+                        .w_full(),
+                );
+            }
+        } else {
+            body = body.child(div().p_3().child(self.status.clone()));
+        }
+        body
+    }
+}

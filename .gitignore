@@ -1,0 +1,8 @@
+.build/
+out/
+*.log
+*.user
+*.pfx
+*.pem
+__pycache__/
+*.pyc

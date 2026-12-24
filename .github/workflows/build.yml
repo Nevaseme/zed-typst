@@ -1,0 +1,58 @@
+name: Build editor
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 1,9,17 * * *"
+permissions:
+  contents: read
+concurrency:
+  group: stable-editor
+  cancel-in-progress: false
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main' && github.repository == 'Nevaseme/zed-typst'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.stable.outputs.version }}
+      commit: ${{ steps.stable.outputs.commit }}
+      needed: ${{ steps.stable.outputs.needed }}
+    steps:
+      - id: stable
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag=$(gh api repos/zed-industries/zed/releases/latest --jq 'select(.draft==false and .prerelease==false) | .tag_name')
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          commit=$(gh api "repos/zed-industries/zed/commits/$tag" --jq .sha)
+          [[ "$commit" =~ ^[a-f0-9]{40}$ ]]
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq '[.[] | select(.draft==false and .prerelease==false)][0].tag_name // ""')
+          if [[ "$GITHUB_EVENT_NAME" == schedule && "$latest" == "$tag"-r* ]]; then
+            echo "needed=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "needed=yes" >> "$GITHUB_OUTPUT"
+          fi
+  build:
+    needs: check
+    if: needs.check.outputs.needed == 'yes'
+    runs-on: windows-2025
+    timeout-minutes: 295
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build, verify preview commands and collect corresponding source
+        shell: pwsh
+        env:
+          ZT_VERSION: ${{ needs.check.outputs.version }}
+          ZT_COMMIT: ${{ needs.check.outputs.commit }}
+        run: ./builder/Build-Editor.ps1 -Version $env:ZT_VERSION -Commit $env:ZT_COMMIT
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: editor-core
+          path: out/core/
+          if-no-files-found: error
+          compression-level: 3
+          retention-days: 10
