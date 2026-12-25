@@ -12,7 +12,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Zed Typst Manager")]
 [assembly: AssemblyProduct("Zed Typst")]
-[assembly: AssemblyVersion("2.1.0.0")]
+[assembly: AssemblyVersion("2.1.1.0")]
 // csc.exe does not emit this attribute automatically. Let Windows negotiate TLS.
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
@@ -143,6 +143,33 @@ internal static class Manager {
         var tmp=target+"."+Guid.NewGuid().ToString("N")+".new";
         File.Copy(source,tmp);File.Move(tmp,target);
     }
+    const string TypstKeys=
+        "{\"context\":\"Editor && extension == typ\",\"bindings\":{\"ctrl-k v\":\"typst::OpenPreviewToTheSide\",\"f8\":\"typst::OpenPreviewToTheSide\"}}";
+    const string MarkdownKeys=
+        "{\"context\":\"Editor && (extension == md || extension == markdown || extension == mdwn || extension == mdc || extension == mdx)\","+
+        "\"bindings\":{\"ctrl-k v\":\"markdown::OpenPreviewToTheSide\",\"f8\":\"markdown::OpenPreviewToTheSide\"}}";
+    const string DefaultKeys="["+TypstKeys+","+MarkdownKeys+"]";
+
+    // An older Manager installs this release before the new Manager runs.
+    // Upgrade only the exact unmodified default once, on first launch.
+    static void UpgradePreviewKeys(){
+        var marker=Path.Combine(Root,"preview-keys-v2");
+        if(File.Exists(marker))return;
+        var file=Path.Combine(Data,@"config\keymap.json");
+        try{
+            if(File.Exists(file)&&(File.GetAttributes(file)&FileAttributes.ReparsePoint)==0&&
+               new FileInfo(file).Length==Utf8.GetByteCount("["+TypstKeys+"]")&&
+               File.ReadAllText(file)=="["+TypstKeys+"]"){
+                var tmp=file+"."+Guid.NewGuid().ToString("N")+".new";
+                try{
+                    File.WriteAllText(tmp,DefaultKeys,Utf8);
+                    if(File.ReadAllText(file)=="["+TypstKeys+"]")File.Replace(tmp,file,null);
+                }finally{if(File.Exists(tmp))File.Delete(tmp);}
+            }
+            using(File.Open(marker,FileMode.CreateNew,FileAccess.Write,FileShare.None)){}
+        }catch(IOException ex){WriteLog("Preview keys: "+ex.Message);}
+         catch(UnauthorizedAccessException ex){WriteLog("Preview keys: "+ex.Message);}
+    }
     static void Prepare(string dir,Package p){
         string config=Directory.CreateDirectory(Path.Combine(Data,"config")).FullName;
         var exe=Path.Combine(dir,@"runtime\tinymist.exe");
@@ -167,8 +194,7 @@ internal static class Manager {
             Save(@"data\config\settings.json",options);
         }
         var keys=Path.Combine(config,"keymap.json");
-        if(!File.Exists(keys))File.WriteAllText(keys,
-            "[{\"context\":\"Editor && extension == typ\",\"bindings\":{\"ctrl-k v\":\"typst::OpenPreviewToTheSide\",\"f8\":\"typst::OpenPreviewToTheSide\"}}]",Utf8);
+        if(!File.Exists(keys))File.WriteAllText(keys,DefaultKeys,Utf8);
         CopyMissing(Path.Combine(dir,"example.typ"),Example);
         CopyMissing(Application.ExecutablePath,Path.Combine(Root,Feed.Program));
     }
@@ -184,6 +210,7 @@ internal static class Manager {
             string list=r.GetAwaiter().GetResult();
             foreach(var action in new[]{"OpenPreviewToTheSide","TogglePreviewSync","RefreshPreview"})
                 if(!list.Contains("typst::"+action))throw new InvalidDataException("タブ機能が不足しています。");
+            if(!list.Contains("markdown::OpenPreviewToTheSide"))throw new InvalidDataException("Markdown プレビューが見つかりません。");
         }
     }
     static void ValidateSlot(Slot slot) {
@@ -373,6 +400,7 @@ internal static class Manager {
             Application.SetCompatibleTextRenderingDefault(false);
             if(s.current!=null){
                 EnsureShortcuts();
+                UpgradePreviewKeys();
                 if(OpenEditor(flag)){
                     Launch(flag=="--sample"?Example:flag=="--launch"?(args.Length>1?args[1]:null):flag);
                     return 0;

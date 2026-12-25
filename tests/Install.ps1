@@ -63,6 +63,19 @@ if((Get-FileHash -LiteralPath $tool).Hash -ne (Get-FileHash -LiteralPath "$base\
 }
 if(!(Test-Path -LiteralPath "$env:ZTM_TEST_ROOT\versions\$first\runtime\tinymist.exe")){throw 'Missing bundled compiler'}
 Write-Output 'PASS installed preview tools and Tinymist'
+$keys="$env:ZTM_TEST_ROOT\data\config\keymap.json"
+function Test-PreviewKeys {
+    $map=Get-Content -LiteralPath $keys -Raw|ConvertFrom-Json
+    foreach($binding in @(@('typ','typst'),@('md','markdown'),@('markdown','markdown'),@('mdx','markdown'))){
+        $match=@($map|Where-Object {$_.context -match ('\bextension == '+$binding[0]+'\b') -and $_.context.StartsWith('Editor && ')})
+        $action=$binding[1]+'::OpenPreviewToTheSide'
+        if($match.Count -ne 1 -or $match[0].bindings.f8 -cne $action -or $match[0].bindings.'ctrl-k v' -cne $action){
+            throw "Incorrect preview binding for $($binding[0])"
+        }
+    }
+}
+Test-PreviewKeys
+Write-Output 'PASS Markdown and Typst keybindings on fresh install'
 $profile="$env:ZTM_TEST_ROOT\data\config\settings.json"
 Add-Content -LiteralPath $profile -Value ' '
 $settings=(Get-FileHash -LiteralPath $profile).Hash
@@ -114,6 +127,9 @@ $env:ZTM_CAPTURE='1'
 $editorLink="$env:ZTM_TEST_ROOT\Programs\Zed Typst.lnk"
 $linkHash=(Get-FileHash -LiteralPath $editorLink).Hash
 Rename-Item -LiteralPath "$env:ZTM_TEST_ROOT\shortcuts-v1" -NewName 'initial-links'
+$legacy='[{"context":"Editor && extension == typ","bindings":{"ctrl-k v":"typst::OpenPreviewToTheSide","f8":"typst::OpenPreviewToTheSide"}}]'
+$custom='[{"context":"Editor","bindings":{"f8":"editor::GoToDiagnostic"}}]'
+[IO.File]::WriteAllText($keys,$legacy)
 foreach($mode in 'default','manager'){
     $params=@{FilePath=$exe;WindowStyle='Hidden';PassThru=$true}
     if($mode -eq 'manager'){$params.ArgumentList='--manager'}
@@ -123,9 +139,14 @@ foreach($mode in 'default','manager'){
     Rename-Item -LiteralPath "$env:ZTM_TEST_ROOT\ui.png" -NewName "$mode.png"
     $desktop="$env:ZTM_TEST_ROOT\Desktop\Zed Typst.lnk"
     if($mode -eq 'default'){
+        Test-PreviewKeys
+        [IO.File]::WriteAllText($keys,$custom)
+        Rename-Item -LiteralPath "$env:ZTM_TEST_ROOT\preview-keys-v2" -NewName 'migrated-keys'
         Rename-Item -LiteralPath $desktop -NewName 'removed-again.lnk'
     }elseif(Test-Path -LiteralPath $desktop){throw 'Recreated deleted desktop link'}
 }
+if([IO.File]::ReadAllText($keys) -cne $custom){throw 'Custom keybindings overwritten on migration'}
+Write-Output 'PASS upgrade from Typst-only shortcuts and preservation of custom keybindings'
 if($linkHash -ne (Get-FileHash -LiteralPath $editorLink).Hash){throw 'Changed existing shortcut'}
 Write-Output 'PASS both Manager entries and one-time migration'
 
