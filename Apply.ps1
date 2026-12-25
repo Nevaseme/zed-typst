@@ -49,7 +49,7 @@ foreach ($entry in @(
     Write-IfDifferent $entry[0] $body
 }
 # Never replace a new upstream Typst module.
-foreach ($newFile in 'typst_preview.rs','typst_zoom.js') {
+foreach ($newFile in 'typst_preview.rs','typst_zoom.js','typst_tools.rs') {
     if (Test-Path -LiteralPath "$Source\crates\zed\src\$newFile") { throw "Upstream already has $newFile" }
 }
 Write-IfDifferent 'crates/zed/Cargo.toml' $manifest
@@ -58,5 +58,6 @@ Write-IfDifferent 'crates/zed/src/main.rs' $main
 Write-IfDifferent $toolbarName $toolbar
 Write-IfDifferent 'crates/zed/src/typst_preview.rs' (Get-Content -LiteralPath "$PSScriptRoot/src/typst_preview.rs" -Raw)
 Write-IfDifferent 'crates/zed/src/typst_zoom.js' (Get-Content -LiteralPath "$PSScriptRoot/src/zoom.js" -Raw)
+Write-IfDifferent 'crates/zed/src/typst_tools.rs' (Get-Content -LiteralPath "$PSScriptRoot/src/typst_tools.rs" -Raw)
 Write-Host "Applied Typst preview to $Source"
 & "$PSScriptRoot\builder\DrawIcon.ps1" -IconPath "$Source\crates\zed\resources\windows\app-icon-dev.ico" -PngPath "$Source\crates\zed\resources\app-icon-dev.png"

@@ -33,7 +33,21 @@ actions!(
         /// Toggle source cursor tracking in this workspace's Typst preview.
         TogglePreviewSync,
         /// Start a fresh preview using the current Tinymist server.
-        RefreshPreview
+        RefreshPreview,
+        /// Move the existing preview to a separate window, or dock it.
+        TogglePreviewWindow,
+        /// Build a searchable PDF from saved files.
+        PreviewPdf,
+        /// Build a draft PDF with placeholders for heavy figures.
+        PreviewDraft,
+        /// Switch between a one-shot compiler and the live server.
+        ToggleLowMemory,
+        /// Insert a table from the grid, clipboard, CSV or TSV.
+        InsertTable,
+        /// Optimize an image and insert a reference to its copy.
+        OptimizeImage,
+        /// Navigate the saved manuscript, including its chapters.
+        DocumentOutline
     ]
 );
 
@@ -64,6 +78,7 @@ pub fn init(cx: &mut App) {
         });
     })
     .detach();
+    tools_init(cx);
 }
 
 fn path_of(buffer: &Entity<Buffer>, cx: &App) -> Option<PathBuf> {
@@ -95,7 +110,7 @@ pub fn open(
     let preview = ws.items_of_type::<Preview>(cx).next();
     if let Some(preview) = preview {
         preview.update(cx, |this, cx| {
-            this.watch(&editor, cx);
+            this.watch(&editor, window, cx);
             if this.root != root || this.failed {
                 this.root = root;
                 this.restart(window, cx);
@@ -217,7 +232,15 @@ struct Surface {
 
 impl Surface {
     fn new(handle: RawWindowHandle, port: u16, ready: Arc<AtomicBool>) -> Result<Self> {
-        let url = format!("http://127.0.0.1:{port}/");
+        Self::at_url(handle, format!("http://127.0.0.1:{port}/"), ready, false)
+    }
+
+    fn at_url(
+        handle: RawWindowHandle,
+        url: String,
+        ready: Arc<AtomicBool>,
+        pdf: bool,
+    ) -> Result<Self> {
         let allowed = url.clone();
         let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Missing LOCALAPPDATA")?)
             .join("ZedTypstLive")
@@ -232,7 +255,9 @@ impl Surface {
             .with_devtools(false)
             .with_clipboard(false)
             .with_hotkeys_zoom(false)
-            .with_initialization_script(
+            .with_initialization_script(if pdf {
+                ""
+            } else {
                 r#"
                 document.addEventListener("pointerdown", event => {
                     if (event.isTrusted && event.button === 0) window.ipc.postMessage("pointer");
@@ -249,8 +274,8 @@ impl Surface {
                     check();
                     setTimeout(() => observer.disconnect(), 15000);
                 }, {once: true});
-            "#,
-            )
+            "#
+            })
             .with_ipc_handler(move |request| {
                 if request.body() == "rendered" {
                     ready.store(true, Ordering::Release);
@@ -258,7 +283,11 @@ impl Surface {
                     click_time.set(Some(Instant::now()));
                 }
             })
-            .with_navigation_handler(move |target| target == allowed || target == "about:blank")
+            .with_navigation_handler(move |target| {
+                target == allowed
+                    || target == "about:blank"
+                    || (pdf && target.split('#').next() == Some(allowed.as_str()))
+            })
             .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
             .with_download_started_handler(|_, _| false)
             .with_url(url)
@@ -320,6 +349,14 @@ struct Preview {
     failed: bool,
     follow: bool,
     reverse_jump: Option<Instant>,
+    mode: Mode,
+    light: Option<lsp::LanguageServerId>,
+    pdf_job: Option<Task<()>>,
+    pdf_pending: bool,
+    pdf_note: Option<SharedString>,
+    floating: Option<gpui::WindowHandle<Floating>>,
+    moving: bool,
+    saves: Option<Subscription>,
 }
 
 impl Preview {
@@ -346,9 +383,17 @@ impl Preview {
             failed: false,
             follow: true,
             reverse_jump: None,
+            mode: Mode::Live,
+            light: None,
+            pdf_job: None,
+            pdf_pending: false,
+            pdf_note: None,
+            floating: None,
+            moving: false,
+            saves: None,
         };
-        this.watch(&editor, cx);
-        cx.subscribe(&workspace, |this, ws, event: &workspace::Event, cx| {
+        this.watch(&editor, window, cx);
+        cx.subscribe_in(&workspace, window, |this, ws, event: &workspace::Event, window,cx| {
             if matches!(event, workspace::Event::ActiveItemChanged)
                 // Avoid act_as here: when this preview itself becomes active,
                 // that fallback would re-borrow it inside its own event handler.
@@ -356,13 +401,16 @@ impl Preview {
                 && editor.entity_id() != this.editor.entity_id()
                 && source(&editor, cx).is_some()
             {
-                this.watch(&editor, cx);
+                this.watch(&editor, window, cx);
                 this.schedule_sync(cx);
             }
         })
         .detach();
         cx.observe_in(&workspace, window, |this, ws, window, cx| {
             if let Some(surface) = &this.surface {
+                if this.floating.is_some() {
+                    return;
+                }
                 if Self::covered(&ws, window, cx) {
                     surface.hide();
                 } else if surface.bounds.get().is_none() {
@@ -384,7 +432,9 @@ impl Preview {
                     this.restart(window, cx);
                 }
                 project::Event::LanguageServerAdded(_, name, _)
-                    if this.failed && name == &LanguageServerName::new_static("tinymist") =>
+                    if this.mode == Mode::Live
+                        && this.failed
+                        && name == &LanguageServerName::new_static("tinymist") =>
                 {
                     this.restart(window, cx);
                 }
@@ -410,7 +460,16 @@ impl Preview {
             },
         )
         .detach();
-        cx.on_release(|this, cx| this.stop(cx)).detach();
+        cx.on_release(|this, cx| {
+            this.stop(cx);
+            this.resume(cx);
+            if let Some(handle) = this.floating.take() {
+                cx.defer(move |cx| {
+                    handle.update(cx, |_, win, _| win.remove_window()).ok();
+                });
+            }
+        })
+        .detach();
         this.restart(window, cx);
         this
     }
@@ -421,7 +480,14 @@ impl Preview {
         })
     }
 
-    fn watch(&mut self, editor: &Entity<Editor>, cx: &mut Context<Self>) {
+    fn watch(&mut self, editor: &Entity<Editor>, window: &mut Window, cx: &mut Context<Self>) {
+        self.saves = Some(
+            cx.subscribe_in(editor, window, |p, _, ev: &EditorEvent, win, cx| {
+                if matches!(ev, EditorEvent::Saved) && p.mode != Mode::Live {
+                    p.compile_pdf(win, true, cx);
+                }
+            }),
+        );
         log::debug!("Typst preview tracking editor {:?}", editor.entity_id());
         self.editor = editor.downgrade();
         self.selection = Some(cx.subscribe(editor, |this, _, event: &EditorEvent, cx| {
@@ -433,10 +499,11 @@ impl Preview {
 
     fn schedule_sync(&mut self, cx: &mut Context<Self>) {
         self.sync_task = None;
-        if self
-            .surface
-            .as_ref()
-            .is_none_or(|s| s.bounds.get().is_none())
+        if self.mode != Mode::Live
+            || self
+                .surface
+                .as_ref()
+                .is_none_or(|s| s.bounds.get().is_none())
             || self
                 .reverse_jump
                 .is_some_and(|t| t.elapsed() < Duration::from_millis(150))
@@ -507,6 +574,10 @@ impl Preview {
     }
 
     fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != Mode::Live {
+            self.compile_pdf(window, true, cx);
+            return;
+        }
         static NEXT: AtomicU64 = AtomicU64::new(1);
         self.stop(cx);
         self.failed = false;
@@ -547,7 +618,7 @@ impl Preview {
                 match result {
                     Ok(surface) => {
                         this.session = Some(session.clone());
-                        this.surface = Some(Rc::new(surface));
+                        this.mount(surface,cx);
                         cx.notify();
                         true
                     }
@@ -617,6 +688,9 @@ impl Item for Preview {
     }
 
     fn deactivated(&mut self, _: &mut Window, _: &mut Context<Self>) {
+        if self.floating.is_some() {
+            return;
+        }
         log::debug!("Typst preview deactivated");
         self.sync_task = None;
         if let Some(surface) = &self.surface {
@@ -627,30 +701,57 @@ impl Item for Preview {
 
 impl Render for Preview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let live = self.mode == Mode::Live;
         let mut body = v_flex().size_full().track_focus(&self.focus).child(
             h_flex()
                 .w_full()
                 .px_2()
                 .py_1()
                 .gap_1()
-                .child(
-                    Button::new(
-                        "follow",
-                        if self.follow {
-                            "Follow: On"
-                        } else {
-                            "Follow: Off"
-                        },
+                .when(live, |row| {
+                    row.child(
+                        Button::new(
+                            "follow",
+                            if self.follow {
+                                "Follow: On"
+                            } else {
+                                "Follow: Off"
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle(cx))),
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle(cx))),
-                )
-                .child(Button::new("out", "−").on_click(cx.listener(|this, _, _, _| this.zoom(-1))))
-                .child(Button::new("in", "+").on_click(cx.listener(|this, _, _, _| this.zoom(1))))
+                    .child(
+                        Button::new("out", "−")
+                            .on_click(cx.listener(|this, _, _, _| this.zoom(-1))),
+                    )
+                    .child(
+                        Button::new("in", "+").on_click(cx.listener(|this, _, _, _| this.zoom(1))),
+                    )
+                    .child(div().w(px(1.)))
+                })
                 .child(
                     Button::new("refresh", if self.failed { "Retry" } else { "Refresh" })
                         .on_click(cx.listener(|this, _, window, cx| this.restart(window, cx))),
+                )
+                .child(
+                    Button::new(
+                        "pop",
+                        if self.floating.is_some() {
+                            "Dock"
+                        } else {
+                            "Window"
+                        },
+                    )
+                    .on_click(cx.listener(|this, _, win, cx| this.float(win, cx))),
                 ),
         );
+        body = body.child(self.tools(cx));
+        if let Some(note) = &self.pdf_note {
+            body = body.child(div().px_2().text_sm().child(note.clone()));
+        }
+        if self.floating.is_some() {
+            return body.child(div().p_3().child("Preview in separate window"));
+        }
         if let Some(surface) = self.surface.clone() {
             if self
                 .workspace
@@ -671,3 +772,5 @@ impl Render for Preview {
         body
     }
 }
+
+include!("typst_tools.rs");

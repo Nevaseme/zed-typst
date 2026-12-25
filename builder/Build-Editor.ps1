@@ -60,7 +60,7 @@ if(!$pr.WaitForExit(90000)){throw 'Action validation timed out'}
 $pr.WaitForExit()
 if($pr.ExitCode){throw 'Cannot launch editor'}
 $actions=Get-Content "$build\actions.json" -Raw
-foreach($a in 'OpenPreviewToTheSide','TogglePreviewSync','RefreshPreview'){
+foreach($a in 'OpenPreviewToTheSide','TogglePreviewSync','RefreshPreview','TogglePreviewWindow','PreviewPdf','PreviewDraft','ToggleLowMemory','InsertTable','OptimizeImage','DocumentOutline'){
     if(!$actions.Contains("typst::$a")){throw "Missing preview action $a"}
 }
 python "$PSScriptRoot\sources.py" --version $Version

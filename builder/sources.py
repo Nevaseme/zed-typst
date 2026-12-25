@@ -89,7 +89,7 @@ for key,row in sorted(deps.items()):
 (out/'RUST-PACKAGES.tsv').write_text(index,encoding='utf8')
 sha=git(src,'rev-parse','HEAD').decode().strip()
 changed=git(src,'diff','--name-only','HEAD').decode().splitlines()
-extra=['crates/zed/src/typst_preview.rs','crates/zed/src/typst_zoom.js']
+extra=['crates/zed/src/typst_preview.rs','crates/zed/src/typst_zoom.js','crates/zed/src/typst_tools.rs']
 (out/'BUILD.json').write_text(json.dumps({'commit':sha,'version':args.version,'modified':changed+extra,
     'target':'x86_64-pc-windows-msvc','cargoLockSha256':digest(src/'Cargo.lock')},indent=2),encoding='utf8')
 paths=[s.decode() for s in git(src,'ls-files','-z').split(b'\0') if s]+extra

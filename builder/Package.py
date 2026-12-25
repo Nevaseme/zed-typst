@@ -57,10 +57,12 @@ for fn in ("editor-sources.zip","dependency-sources.zip"):
         require(z.testzip() is None,"Damaged "+fn)
         if fn.startswith("editor"):
             require(hashlib.sha256(z.read("editor/Cargo.lock")).hexdigest()==build["cargoLockSha256"],"Lock mismatch")
-            for name in ["editor/crates/zed/src/typst_preview.rs","editor/crates/zed/src/typst_zoom.js"]:
+            for name in ["editor/crates/zed/src/typst_preview.rs","editor/crates/zed/src/typst_zoom.js","editor/crates/zed/src/typst_tools.rs"]:
                 require(name in z.namelist(),"Missing preview source")
+                require(z.read(name).replace(b"\r\n",b"\n")== (root/"src"/Path(name).name.replace("typst_zoom.js","zoom.js")).read_bytes().replace(b"\r\n",b"\n"),"Rebuild the editor after changing preview sources")
     shutil.copyfile(core/fn,dest/fn)
 require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",args.manager_version),"Manager version format")
+add("app/TypstTools.exe",root/"out/TypstTools.exe")
 build.update(tag=args.tag,builderCommit=args.builder,managerVersion=args.manager_version,
              runtime={"tinymist":"0.15.14","typst":"0.2.2"})
 (dest/"BUILD.json").write_text(json.dumps(build,indent=2)+"\n",encoding="utf-8")
