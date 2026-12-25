@@ -129,7 +129,7 @@ jobs:
           cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
           **[Zed-Typst-Manager.exe をダウンロード](https://github.com/Nevaseme/zed-typst/releases/latest/download/Zed-Typst-Manager.exe)**
 
-          「インストール」→「サンプルを開く」→ 原稿で F8
+          「インストール」を押したら、デスクトップの「Zed Typst」からエディタを起動できます。原稿で F8 を押すとプレビューが開きます。
 
           [使い方](https://github.com/Nevaseme/zed-typst#readme) · Windows x64 · コード署名なし
 

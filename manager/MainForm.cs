@@ -125,6 +125,9 @@ internal sealed class MainForm:Form {
         timer.Stop();
         try{
             Size before=ClientSize;
+            if(Manager.OpenEditor("")||!Manager.OpenEditor("--launch")||
+                Manager.OpenEditor("--manager")||!Manager.OpenEditor("--sample"))
+                throw new Exception("Wrong double-click or Manager launch behavior");
             if(menu.Visible||primary.Right>before.Width||!Text.Contains("Manager "+Manager.AppVersion))
                 throw new Exception("Install layout or Manager version");
             WindowState=FormWindowState.Minimized;

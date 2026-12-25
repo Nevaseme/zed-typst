@@ -11,6 +11,7 @@ $exe=if($Test){"$stage\Manager.test.exe"}else{"$out\Zed-Typst-Manager.exe"}
 $compiler="$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 $opts=@('/nologo','/platform:x64','/target:winexe','/optimize+','/codepage:65001',"/out:$exe","/win32icon:$stage\manager.ico")
 $opts+="/resource:$stage\editor.ico,editor.ico"
+$opts+="/resource:$stage\manager.ico,manager.ico"
 foreach($assembly in 'System.Windows.Forms','System.Drawing','System.Web.Extensions','Microsoft.CSharp','System.Net.Http','System.IO.Compression','System.IO.Compression.FileSystem'){
     $opts+="/reference:$assembly.dll"
 }

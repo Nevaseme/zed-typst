@@ -12,7 +12,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Zed Typst Manager")]
 [assembly: AssemblyProduct("Zed Typst")]
-[assembly: AssemblyVersion("2.0.3.0")]
+[assembly: AssemblyVersion("2.0.4.0")]
 // csc.exe does not emit this attribute automatically. Let Windows negotiate TLS.
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
@@ -262,6 +262,7 @@ internal static class Manager {
             s.current=new Slot{tag=p.tag,directory=slotId,manager=p.files[Feed.Program],index=Feed.Hash(Path.Combine(dir,"package.json"))};
             if(cmd=="install")s.tabs=true;
             Save("state.json",s);
+            if(s.previous==null)EnsureShortcuts();
             File.WriteAllText(Path.Combine(Root,"checked"),"");
             Progress(s.previous==null?"エディタをインストールしました。":
                 cmd=="repair"?"再インストールが完了しました。":
@@ -297,18 +298,49 @@ internal static class Manager {
         }
         return 0;
     }
-    internal static void Shortcut(){
-        var linkPath=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),"Zed Typst.lnk");
-        if(File.Exists(linkPath))throw new IOException("同名のショートカットが既にあります。");
+    static string ShortcutFolder(bool desktop){
+#if TEST
+        return Directory.CreateDirectory(Path.Combine(Root,desktop?"Desktop":"Programs")).FullName;
+#else
+        string folder=Environment.GetFolderPath(desktop?Environment.SpecialFolder.DesktopDirectory:Environment.SpecialFolder.Programs);
+        if(String.IsNullOrEmpty(folder))throw new DirectoryNotFoundException("ショートカットの保存先が見つかりません。");
+        return folder;
+#endif
+    }
+    static void CreateShortcut(bool desktop,bool manage,bool automatic){
+        string linkPath=Path.Combine(ShortcutFolder(desktop),manage?"Zed Typst Manager.lnk":"Zed Typst.lnk");
+        if(File.Exists(linkPath)){
+            if(automatic)return;
+            throw new IOException("同名のショートカットが既にあります。");
+        }
         dynamic sh=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
         dynamic link=sh.CreateShortcut(linkPath);
-        string icon=Path.Combine(Root,"editor.ico");
+        string resource=manage?"manager.ico":"editor.ico";
+        string icon=Path.Combine(Root,resource);
         if(!File.Exists(icon)){
-            using(var source=typeof(Manager).Assembly.GetManifestResourceStream("editor.ico"))
+            using(var source=typeof(Manager).Assembly.GetManifestResourceStream(resource))
             using(var file=new FileStream(icon,FileMode.CreateNew,FileAccess.Write))source.CopyTo(file);
         }
-        link.IconLocation=icon+",0";link.Description="エディタを直接起動";
-        link.TargetPath=Path.Combine(Root,Feed.Program);link.Arguments="--launch";link.WorkingDirectory=Root;link.Save();
+        link.IconLocation=icon+",0";link.Description=manage?"更新と設定":"エディタを直接起動";
+        link.TargetPath=Path.Combine(Root,Feed.Program);link.Arguments=manage?"--manager":"--launch";
+        link.WorkingDirectory=Root;link.Save();
+    }
+    internal static void Shortcut(){CreateShortcut(true,false,false);}
+    static void EnsureShortcuts(){
+        // One migration for existing installations. Respect removed shortcuts on later launches.
+        var marker=Path.Combine(Root,"shortcuts-v1");
+        if(File.Exists(marker))return;
+        try{
+            using(File.Open(marker,FileMode.CreateNew,FileAccess.Write,FileShare.None)){}
+        }catch(IOException){return;}catch(UnauthorizedAccessException){return;}
+        foreach(string kind in new[]{"desktop","editor","manager"}){
+            try{CreateShortcut(kind=="desktop",kind=="manager",true);}
+            catch(Exception ex){WriteLog("Shortcut "+kind+" "+ex.Message);}
+        }
+    }
+    internal static bool OpenEditor(string flag) {
+        if(String.IsNullOrEmpty(flag)||flag=="--manager")return false;
+        return flag=="--launch"||flag=="--sample"||File.Exists(flag)||Directory.Exists(flag);
     }
     [STAThread]
     static int Main(string[] args){
@@ -339,9 +371,12 @@ internal static class Manager {
             if(worker)return Run(flag.Substring(2));
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            if(s.current!=null&&(flag=="--launch"||flag=="--sample"||File.Exists(flag)||Directory.Exists(flag))){
-                Launch(flag=="--sample"?Example:flag=="--launch"?(args.Length>1?args[1]:null):flag);
-                return 0;
+            if(s.current!=null){
+                EnsureShortcuts();
+                if(OpenEditor(flag)){
+                    Launch(flag=="--sample"?Example:flag=="--launch"?(args.Length>1?args[1]:null):flag);
+                    return 0;
+                }
             }
             Application.Run(new MainForm());
             return 0;

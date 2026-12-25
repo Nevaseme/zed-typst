@@ -43,6 +43,19 @@ Set-Feed $tag
 Invoke-Client install
 $before=Read-State
 if(!$before.tabs -or !$before.auto -or $before.current.tag -ne $tag){throw 'Wrong installed version'}
+$shell=New-Object -ComObject WScript.Shell
+foreach($path in 'Desktop\Zed Typst.lnk','Programs\Zed Typst.lnk','Programs\Zed Typst Manager.lnk'){
+    $shortcut="$env:ZTM_TEST_ROOT\$path"
+    if(!(Test-Path -LiteralPath $shortcut)){throw "Missing $path"}
+    $lnk=$shell.CreateShortcut($shortcut)
+    $editor=$path -notlike '*Manager.lnk'
+    $expected=if($editor){'--launch'}else{'--manager'}
+    $icon=if($editor){'editor.ico'}else{'manager.ico'}
+    if($lnk.TargetPath -ne "$env:ZTM_TEST_ROOT\Zed-Typst-Manager.exe" -or $lnk.Arguments -ne $expected -or
+       $lnk.IconLocation -notlike "*$icon,*" -or !(Test-Path "$env:ZTM_TEST_ROOT\$icon")){throw "Broken $path"}
+}
+Rename-Item -LiteralPath "$env:ZTM_TEST_ROOT\Desktop\Zed Typst.lnk" -NewName 'Removed.lnk'
+Write-Output 'PASS direct desktop launch and separate Start menu entries'
 $first=$before.current.directory
 $profile="$env:ZTM_TEST_ROOT\data\config\settings.json"
 Add-Content -LiteralPath $profile -Value ' '
@@ -80,6 +93,7 @@ if((Read-State).current.directory -ne $first -or (Read-State).auto){throw 'Rollb
 Invoke-Client auto
 if((Read-State).current.directory -ne $first){throw 'Overrode automatic pause'}
 if((Get-FileHash -LiteralPath $profile).Hash -ne $settings){throw 'User settings overwritten'}
+if(Test-Path -LiteralPath "$env:ZTM_TEST_ROOT\Desktop\Zed Typst.lnk"){throw 'Restored deleted shortcut'}
 if(Test-Path -LiteralPath "$env:LOCALAPPDATA\Programs\Zed\Zed.exe"){
     Invoke-Client official
     if((Read-State).tabs){throw 'Official mode failed'}
@@ -87,6 +101,27 @@ if(Test-Path -LiteralPath "$env:LOCALAPPDATA\Programs\Zed\Zed.exe"){
     if(!(Read-State).tabs){throw 'Return to tabs failed'}
 }
 Write-Output 'PASS immutable metadata, download validation, atomic activation, auto-update, settings, rollback'
+
+# Upgrading an older installation creates missing links only once. Opening
+# Manager directly or via its Start menu entry must show the management UI.
+$env:ZTM_CAPTURE='1'
+$editorLink="$env:ZTM_TEST_ROOT\Programs\Zed Typst.lnk"
+$linkHash=(Get-FileHash -LiteralPath $editorLink).Hash
+Rename-Item -LiteralPath "$env:ZTM_TEST_ROOT\shortcuts-v1" -NewName 'initial-links'
+foreach($mode in 'default','manager'){
+    $params=@{FilePath=$exe;WindowStyle='Hidden';PassThru=$true}
+    if($mode -eq 'manager'){$params.ArgumentList='--manager'}
+    $ui=Start-Process @params
+    if(!$ui.WaitForExit(20000)){$ui.Kill();throw "Manager test timed out: $mode"}
+    if($ui.ExitCode -ne 0 -or !(Test-Path -LiteralPath "$env:ZTM_TEST_ROOT\ui.png")){throw "Manager did not open: $mode"}
+    Rename-Item -LiteralPath "$env:ZTM_TEST_ROOT\ui.png" -NewName "$mode.png"
+    $desktop="$env:ZTM_TEST_ROOT\Desktop\Zed Typst.lnk"
+    if($mode -eq 'default'){
+        Rename-Item -LiteralPath $desktop -NewName 'removed-again.lnk'
+    }elseif(Test-Path -LiteralPath $desktop){throw 'Recreated deleted desktop link'}
+}
+if($linkHash -ne (Get-FileHash -LiteralPath $editorLink).Hash){throw 'Changed existing shortcut'}
+Write-Output 'PASS both Manager entries and one-time migration'
 
 # Exercise a real window, with a separate empty profile and no network access.
 $env:ZTM_LAYOUT_STATE="$env:ZTM_TEST_ROOT\state.json"
