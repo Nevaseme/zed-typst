@@ -5,45 +5,56 @@ const form = el("form"), field = el("input"), save = el("#save"), status = el("#
 const back = el("#back"), forward = el("#forward");
 const hint = "本文をクリック、または直したい部分をドラッグ";
 let api, pdf, number = 1, serial = 0, original, saving = false, drawing = false, timer;
+let pending = null;
 function send(value) {
     window.ipc.postMessage(JSON.stringify([++serial, number, original, value]));
 }
 function close() {
     if (saving) return;
     ++serial;
+    pending = null;
     form.hidden = true;
     status.textContent = hint;
     getSelection().removeAllRanges();
 }
-function edit(run) {
-    if (drawing || saving || !form.hidden) return;
+function edit(run, event) {
+    if (drawing || saving || pending || !form.hidden) return;
     const selection = getSelection();
-    let chosen = run.textContent;
-    if (!selection.isCollapsed && runs.contains(selection.anchorNode)
-        && runs.contains(selection.focusNode)) {
-        chosen = selection.toString();
-    }
-    original = chosen.trim();
+    const selected = !selection.isCollapsed && runs.contains(selection.anchorNode)
+        && runs.contains(selection.focusNode);
+    original = (selected ? selection.toString() : run.textContent).trim();
     if (!original || original.includes("\n")) {
         status.textContent = "1行の中で選択してください。";
         return;
     }
-    const rect = run.getBoundingClientRect(), bounds = paper.getBoundingClientRect();
-    field.value = original;
-    field.disabled = save.disabled = true;
-    form.hidden = false;
-    form.style.top = Math.max(0, rect.top - bounds.top - 9) + "px";
-    form.style.left = Math.max(0, Math.min(bounds.width - form.offsetWidth, rect.left - bounds.left - 8)) + "px";
-    el("#target").textContent = "原稿を確認中…";
-    status.textContent = "";
-    form.scrollIntoView({block:"nearest"});
+    // A generated citation can share the baseline with its sentence. Retry
+    // only the literal prefix, never a drag selection or the citation itself.
+    let prefix = null;
+    const citation = original.match(/(?:\[\d+\]|〔\d+〕|【\d+】|（\d+）|\(\d+\))[。.]?$/u);
+    if (!selected && citation && citation.index >= 4) {
+        const range = document.createRange();
+        range.setStart(run.firstChild, run.textContent.lastIndexOf(citation[0]));
+        range.setEndAfter(run.firstChild);
+        if (event.clientX < range.getBoundingClientRect().left) {
+            prefix = original.slice(0, citation.index).trimEnd();
+        }
+    }
+    pending = {run, prefix};
+    status.textContent = "原稿を確認中…";
     send(null);
 }
-window.pdfReply = (id, ok, message) => {
+window.pdfReply = (id, ok, message, literal) => {
     if (id !== serial) return;
     if (!ok) {
+        if (pending?.prefix && message.startsWith("原稿の本文と一致しません")) {
+            original = pending.prefix;
+            pending.prefix = null;
+            send(null);
+            return;
+        }
+        pending = null;
         status.textContent = message;
-        if (!saving) { form.hidden = true; getSelection().removeAllRanges(); }
+        if (!saving) return;
         saving = false;
         el("#cancel").disabled = false;
         field.disabled = false;
@@ -51,8 +62,19 @@ window.pdfReply = (id, ok, message) => {
         return;
     }
     if (saving) { status.textContent = "保存しました。PDF を更新中…"; return; }
+    if (!pending) return;
+    const rect = pending.run.getBoundingClientRect(), bounds = paper.getBoundingClientRect();
+    pending = null;
+    original = literal ?? original;
+    field.value = original;
+    save.disabled = true;
+    form.hidden = false;
+    form.style.top = Math.max(0, rect.top - bounds.top - 9) + "px";
+    form.style.left = Math.max(0, Math.min(bounds.width - form.offsetWidth, rect.left - bounds.left - 8)) + "px";
+    status.textContent = "";
     el("#target").textContent = message;
     field.disabled = false;
+    form.scrollIntoView({block:"nearest"});
     field.focus();
     field.select();
 };
@@ -71,7 +93,7 @@ function fail(e) {
     console.error(e);
 }
 async function draw(pageNumber) {
-    if (drawing || !form.hidden || !pdf) return;
+    if (drawing || pending || !form.hidden || !pdf) return;
     drawing = true;
     back.disabled = forward.disabled = true;
     runs.replaceChildren();
@@ -115,7 +137,7 @@ async function draw(pageNumber) {
             const sx = line.width / Math.max(1, ctx.measureText(line.text).width);
             Object.assign(span.style, {left:line.x+"px", top:(line.y-line.h*.88)+"px",
                 fontSize:line.h+"px", transform:"scaleX("+sx+")"});
-            span.onmouseup = event => { if (event.button === 0) edit(span); };
+            span.onmouseup = event => { if (event.button === 0) edit(span, event); };
             frag.appendChild(span);
         }
         runs.appendChild(frag);

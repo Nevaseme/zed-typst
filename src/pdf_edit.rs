@@ -121,7 +121,7 @@ impl PdfSession {
         old: String,
         new: Option<String>,
         cx: &mut gpui::AsyncWindowContext,
-    ) -> Result<String> {
+    ) -> Result<(String, String)> {
         let ws = self.owner.update(cx, |p, cx| {
             self.current(p, cx)?;
             p.workspace.upgrade().context("Workspace closed")
@@ -158,6 +158,7 @@ impl PdfSession {
             })
             .await?;
         let file = target.file.clone();
+        let literal = target.source[target.span.clone()].to_owned();
         self.owner.update(cx, |p, cx| self.current(p, cx))??;
         let item = ws
             .update_in(cx, |ws, win, cx| {
@@ -222,7 +223,7 @@ impl PdfSession {
         if let Some(task) = save {
             task.await?;
         }
-        Ok(label)
+        Ok((label, literal))
     }
 }
 
@@ -268,21 +269,21 @@ impl Preview {
                 }) else {
                     break;
                 };
-                let (ok, note) = match result {
-                    Ok(label) => {
+                let (ok, note, literal) = match result {
+                    Ok((label, literal)) => {
                         if !applying {
-                            checked = Some((page, old));
+                            checked = Some((page, literal.clone()));
                         }
-                        (true, label)
+                        (true, label, Some(literal))
                     }
                     Err(e) => {
                         if !applying {
                             checked = None;
                         }
-                        (false, e.to_string())
+                        (false, e.to_string(), None)
                     }
                 };
-                let reply = serde_json::to_string(&(id, ok, note)).unwrap();
+                let reply = serde_json::to_string(&(id, ok, note, literal)).unwrap();
                 view.view
                     .evaluate_script(&format!("window.pdfReply?.(...{reply})"))
                     .log_err();
