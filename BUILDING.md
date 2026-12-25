@@ -10,6 +10,7 @@ Windows x64、PowerShell 7、Git、Python 3.11 以降、Rustup、Visual Studio �
 $b = Get-Content ./BUILD.json -Raw | ConvertFrom-Json
 ./builder/Build-Editor.ps1 -Version $b.version -Commit $b.commit
 ./builder/Package.ps1 -Tag $b.tag -Builder $b.builderCommit
+./tests/Tools.ps1
 ./tests/Install.ps1
 ```
 
@@ -25,6 +26,6 @@ $b = Get-Content ./BUILD.json -Raw | ConvertFrom-Json
 
 ## ソースとライセンス
 
-- エディタの変更と Manager は [GPL-3.0-or-later](LICENSE) です。
+- エディタの変更、Manager、TypstTools は [GPL-3.0-or-later](LICENSE) です。TypstTools のソースは各タグの `tools/` にあります。
 - 各リリースの `editor-sources.zip` に変更後のエディタ、`dependency-sources.zip` に依存ソースを収録しています。Manager のソースは各タグの `manager/` にあります。
 - [Zed](https://github.com/zed-industries/zed)、[Tinymist](https://github.com/Myriad-Dreamin/tinymist)、[Typst 拡張](https://github.com/weethet/typst.zed) などのライセンスは配布パッケージの `licenses/` を参照してください。

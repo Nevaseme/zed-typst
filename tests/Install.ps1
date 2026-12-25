@@ -57,6 +57,12 @@ foreach($path in 'Desktop\Zed Typst.lnk','Programs\Zed Typst.lnk','Programs\Zed 
 Rename-Item -LiteralPath "$env:ZTM_TEST_ROOT\Desktop\Zed Typst.lnk" -NewName 'Removed.lnk'
 Write-Output 'PASS direct desktop launch and separate Start menu entries'
 $first=$before.current.directory
+$tool="$env:ZTM_TEST_ROOT\versions\$first\app\TypstTools.exe"
+if((Get-FileHash -LiteralPath $tool).Hash -ne (Get-FileHash -LiteralPath "$base\out\TypstTools.exe").Hash){
+    throw 'Installed Typst tools differ from packaged executable'
+}
+if(!(Test-Path -LiteralPath "$env:ZTM_TEST_ROOT\versions\$first\runtime\tinymist.exe")){throw 'Missing bundled compiler'}
+Write-Output 'PASS installed preview tools and Tinymist'
 $profile="$env:ZTM_TEST_ROOT\data\config\settings.json"
 Add-Content -LiteralPath $profile -Value ' '
 $settings=(Get-FileHash -LiteralPath $profile).Hash

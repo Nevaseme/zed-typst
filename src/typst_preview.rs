@@ -112,6 +112,14 @@ pub fn open(
         preview.update(cx, |this, cx| {
             this.watch(&editor, window, cx);
             if this.root != root || this.failed {
+                if this.root != root {
+                    this.resume(cx);
+                    this.mode = Mode::Live;
+                    this.pdf_job = None;
+                    this.pdf_note = None;
+                    this.page = 1;
+                    this.clear_page(cx);
+                }
                 this.root = root;
                 this.restart(window, cx);
             } else {
@@ -350,7 +358,10 @@ struct Preview {
     follow: bool,
     reverse_jump: Option<Instant>,
     mode: Mode,
-    light: Option<lsp::LanguageServerId>,
+    light: Option<project::lsp_store::OpenLspBufferHandle>,
+    page: u32,
+    pages: u32,
+    raster: Option<Entity<PrintedPage>>,
     pdf_job: Option<Task<()>>,
     pdf_pending: bool,
     pdf_note: Option<SharedString>,
@@ -385,6 +396,9 @@ impl Preview {
             reverse_jump: None,
             mode: Mode::Live,
             light: None,
+            page: 1,
+            pages: 1,
+            raster: None,
             pdf_job: None,
             pdf_pending: false,
             pdf_note: None,
@@ -751,6 +765,9 @@ impl Render for Preview {
         }
         if self.floating.is_some() {
             return body.child(div().p_3().child("Preview in separate window"));
+        }
+        if let Some(page) = &self.raster {
+            return body.child(page.clone());
         }
         if let Some(surface) = self.surface.clone() {
             if self

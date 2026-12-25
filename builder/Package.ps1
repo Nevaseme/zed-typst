@@ -16,6 +16,7 @@ Get-Pinned 'https://github.com/Myriad-Dreamin/tinymist/releases/download/v0.15.1
 $zip=[IO.Compression.ZipFile]::OpenRead("$tools\tinymist.zip")
 try{[IO.Compression.ZipFileExtensions]::ExtractToFile($zip.GetEntry('tinymist.exe'),"$tools\tinymist.exe",$true)}finally{$zip.Dispose()}
 & "$PSScriptRoot\Build-Manager.ps1"
+& "$PSScriptRoot\Build-Tools.ps1"
 $managerVersion=([version](Get-Item -LiteralPath "$root\out\Zed-Typst-Manager.exe").VersionInfo.FileVersion).ToString(3)
 python "$PSScriptRoot\Package.py" --tag $Tag --builder $Builder --manager-version $managerVersion
 if($LASTEXITCODE){throw 'Cannot prepare release'}

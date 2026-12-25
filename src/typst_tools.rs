@@ -7,6 +7,7 @@ enum Mode {
     Live,
     Pdf,
     Draft,
+    Page,
 }
 
 fn workspace_root(
@@ -164,9 +165,11 @@ fn tools_init(cx: &mut App) {
             ($name:ty,$kind:literal) => {
                 ws.register_action(|ws, _: &$name, win, cx| {
                     let editor = if $kind == "outline" {
-                        ws.items_of_type::<Preview>(cx)
-                            .next()
-                            .and_then(|v| v.read(cx).root_editor(cx))
+                        ws.items_of_type::<Preview>(cx).next().and_then(|v| {
+                            let root = &v.read(cx).root;
+                            ws.items_of_type::<Editor>(cx)
+                                .find(|ed| source(ed, cx).as_ref() == Some(root))
+                        })
                     } else {
                         None
                     };
@@ -223,29 +226,84 @@ fn hwnd(win: &Window) -> Result<isize> {
     }
 }
 
+// The cache belongs to this page, so navigating drops the previous decoded image.
+enum PrintedOutput {
+    Pdf(Surface),
+    Page(PathBuf, u32, u32),
+}
+struct PrintedPage(PathBuf);
+impl Render for PrintedPage {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .image_cache(gpui::retain_all("printed-page"))
+            .id("typst-page")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .child(gpui::img(self.0.clone()).w_full().h_auto())
+    }
+}
+
 struct Floating {
     surface: Option<Rc<Surface>>,
+    raster: Option<Entity<PrintedPage>>,
     home: isize,
 }
 
 impl Render for Floating {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let surface = self.surface.clone();
-        div().size_full().child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, _, _| {
-                    if let Some(s) = surface {
-                        s.place(bounds);
-                    }
-                },
+        if let Some(page) = &self.raster {
+            return v_flex().size_full().child(page.clone()).into_any_element();
+        }
+        div()
+            .size_full()
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, _, _| {
+                        if let Some(s) = surface {
+                            s.place(bounds);
+                        }
+                    },
+                )
+                .size_full(),
             )
-            .size_full(),
-        )
+            .into_any_element()
     }
 }
 
 impl Preview {
+    fn clear_page(&mut self, cx: &mut Context<Self>) {
+        self.raster = None;
+        if let Some(handle) = self.floating {
+            handle
+                .update(cx, |f, _, cx| {
+                    f.raster = None;
+                    // Release a detached WebView when changing rendering engines.
+                    if let Some(view) = f.surface.take() {
+                        view.hide();
+                    }
+                    cx.notify();
+                })
+                .ok();
+        }
+    }
+    fn mount_page(&mut self, file: PathBuf, index: u32, total: u32, cx: &mut Context<Self>) {
+        self.page = index;
+        self.pages = total;
+        let page = cx.new(|_| PrintedPage(file));
+        if let Some(handle) = self.floating {
+            handle
+                .update(cx, |f, _, cx| {
+                    f.raster = Some(page.clone());
+                    cx.notify();
+                })
+                .ok();
+        }
+        self.raster = Some(page);
+    }
     fn mount(&mut self, surface: Surface, cx: &mut Context<Self>) {
         let surface = Rc::new(surface);
         if let Some(handle) = self.floating {
@@ -306,6 +364,7 @@ impl Preview {
             cx.new(|_| Floating {
                 home,
                 surface: None,
+                raster: None,
             })
         });
         cx.spawn(async move |this, cx| {
@@ -321,6 +380,8 @@ impl Preview {
                 if let Some(handle) = result.log_err() {
                     let moved = handle
                         .update(cx, |f, w, cx| {
+                            f.raster = p.raster.clone();
+                            cx.notify();
                             if let Some(surface) = p.surface.clone() {
                                 surface.hide();
                                 surface.view.reparent(hwnd(w)?)?;
@@ -399,24 +460,95 @@ impl Preview {
                     .on_click(cx.listener(move |p, _, w, cx| p.tool(kind, w, cx))),
             );
         }
+        if self.mode == Mode::Page {
+            row = row
+                .child(
+                    Button::new("prev-page", "‹")
+                        .disabled(self.page <= 1)
+                        .on_click(cx.listener(|p, _, win, cx| p.turn_page(-1, win, cx))),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .child(format!("{} / {}", self.page, self.pages)),
+                )
+                .child(
+                    Button::new("next-page", "›")
+                        .disabled(self.page >= self.pages)
+                        .on_click(cx.listener(|p, _, win, cx| p.turn_page(1, win, cx))),
+                );
+        }
         row
     }
-    fn resume(&mut self, cx: &mut App) {
-        if self.light.take().is_none() {
-            return;
+    fn turn_page(&mut self, direction: i32, win: &mut Window, cx: &mut Context<Self>) {
+        let page = self
+            .page
+            .saturating_add_signed(direction)
+            .clamp(1, self.pages);
+        if self.page != page {
+            self.page = page;
+            self.compile_pdf(win, false, cx);
         }
+    }
+    fn resume(&mut self, cx: &mut App) {
+        let Some(registration) = self.light.take() else {
+            return;
+        };
         let project = self.project.clone();
         let buffer = self.root.clone();
         cx.defer(move |cx| {
             project.update(cx, |project, cx| {
-                let which =
-                    lsp::LanguageServerSelector::Name(LanguageServerName::new_static("tinymist"));
-                project.restart_language_servers_for_buffers(
-                    vec![buffer],
-                    [which].into_iter().collect(),
-                    cx,
-                );
+                // Restart only Tinymist. The editor clears its registrations on
+                // LanguageServerRemoved, including those for hidden chapters.
+                let mut buffers = project
+                    .opened_buffers(cx)
+                    .into_iter()
+                    .filter(|b| {
+                        path_of(b, cx).is_some()
+                            && b.read(cx).file().map(|f| f.worktree_id(cx))
+                                == buffer.read(cx).file().map(|f| f.worktree_id(cx))
+                    })
+                    .collect::<Vec<_>>();
+                if !buffers.contains(&buffer) {
+                    buffers.push(buffer.clone());
+                }
+                let name = LanguageServerName::new_static("tinymist");
+                if project
+                    .language_server_id_for_name(buffer.read(cx), &name, cx)
+                    .is_none()
+                {
+                    project.restart_language_servers_for_buffers(
+                        buffers,
+                        [lsp::LanguageServerSelector::Name(name)]
+                            .into_iter()
+                            .collect(),
+                        cx,
+                    );
+                }
+            });
+            // The restart runs asynchronously and ignores buffers that are
+            // no longer registered. Keep the root alive until Zed assigns a server.
+            cx.spawn(async move |cx| {
+                let _registration = registration;
+                for _ in 0..80 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    if cx.update(|cx| {
+                        project
+                            .read(cx)
+                            .language_server_id_for_name(
+                                buffer.read(cx),
+                                &LanguageServerName::new_static("tinymist"),
+                                cx,
+                            )
+                            .is_some()
+                    }) {
+                        break;
+                    }
+                }
             })
+            .detach();
         });
     }
     fn toggle_light(&mut self, win: &mut Window, cx: &mut Context<Self>) {
@@ -430,10 +562,10 @@ impl Preview {
             return;
         };
         let id = server.server_id();
-        self.light = Some(id);
-        if self.mode == Mode::Live {
-            self.switch(Mode::Pdf, win, cx);
-        }
+        self.light = Some(self.project.update(cx, |project, cx| {
+            project.register_buffer_with_language_servers(&self.root, cx)
+        }));
+        self.switch(Mode::Page, win, cx);
         self.project.update(cx, |project, cx| {
             project.stop_language_servers_for_buffers(
                 Vec::new(),
@@ -448,6 +580,13 @@ impl Preview {
         if mode == self.mode {
             return;
         }
+        if self.mode == Mode::Page || mode == Mode::Page {
+            self.stop(cx);
+            self.clear_page(cx);
+            if mode != Mode::Page {
+                self.resume(cx);
+            }
+        }
         self.mode = mode;
         self.generation = 0;
         self.pdf_note = None;
@@ -455,7 +594,6 @@ impl Preview {
         self.failed = false;
         if mode == Mode::Live {
             self.pdf_job = None;
-            self.resume(cx);
             self.restart(win, cx);
         } else {
             self.sync_task = None;
@@ -486,11 +624,49 @@ impl Preview {
             }
         };
         let mode = self.mode;
-        let kind = if mode == Mode::Draft { "draft" } else { "pdf" };
+        let page = self.page;
+        let kind = match mode {
+            Mode::Draft => "draft".to_owned(),
+            Mode::Page => format!("page-{page}"),
+            _ => "pdf".to_owned(),
+        };
         self.pdf_note = Some("Compiling saved files…".into());
         let owner = Window::window_handle(win);
         self.pdf_job = Some(cx.spawn_in(win, async move |this, cx| {
-            let result = run_tool(kind, &path, &root, force).await.and_then(|out| {
+            let result = run_tool(&kind, &path, &root, force).await;
+            let skip = this
+                .update_in(cx, |p, win, cx| {
+                    if p.mode == Mode::Live {
+                        return true;
+                    }
+                    if p.pdf_pending
+                        || p.mode != mode
+                        || p.page != page
+                        || path_of(&p.root, cx).as_ref() != Some(&path)
+                    {
+                        p.pdf_pending = false;
+                        p.pdf_job = None;
+                        p.compile_pdf(win, true, cx);
+                        return true;
+                    }
+                    false
+                })
+                .unwrap_or(true);
+            if skip {
+                return;
+            }
+            let result = result.and_then(|out| {
+                if mode == Mode::Page {
+                    let (file, index, total): (PathBuf, u32, u32) = serde_json::from_str(&out)?;
+                    ensure!(
+                        file.is_absolute()
+                            && file.extension().is_some_and(|t| t == "png")
+                            && index > 0
+                            && index <= total,
+                        "Invalid preview page"
+                    );
+                    return Ok(PrintedOutput::Page(file, index, total));
+                }
                 let file = PathBuf::from(out.trim());
                 ensure!(
                     file.is_absolute() && file.extension().is_some_and(|t| t == "pdf"),
@@ -509,24 +685,33 @@ impl Preview {
                     Arc::new(AtomicBool::new(false)),
                     true,
                 )
+                .map(PrintedOutput::Pdf)
             });
             this.update_in(cx, |p, win, cx| {
                 p.pdf_job = None;
                 if p.mode == Mode::Live {
                     return;
                 }
-                if p.pdf_pending || p.mode != mode || path_of(&p.root, cx).as_ref() != Some(&path) {
+                if p.pdf_pending
+                    || p.mode != mode
+                    || p.page != page
+                    || path_of(&p.root, cx).as_ref() != Some(&path)
+                {
                     p.pdf_pending = false;
                     p.compile_pdf(win, true, cx);
                     return;
                 }
                 match result {
-                    Ok(surface) => {
+                    Ok(PrintedOutput::Page(file, index, total)) => {
+                        p.failed = false;
+                        p.mount_page(file, index, total, cx);
+                        p.pdf_note =
+                            Some("Low RAM · save to update · Live restores Tinymist".into());
+                    }
+                    Ok(PrintedOutput::Pdf(surface)) => {
                         p.failed = false;
                         p.mount(surface, cx);
-                        let note = if p.light.is_some() {
-                            "Low RAM · Live restores Tinymist"
-                        } else if mode == Mode::Draft {
+                        let note = if mode == Mode::Draft {
                             "Draft · placeholders"
                         } else {
                             "PDF · Ctrl+F"
@@ -536,9 +721,14 @@ impl Preview {
                     Err(e) => {
                         p.failed = true;
                         let msg = e.to_string();
+                        let hint = if p.surface.is_some() || p.raster.is_some() {
+                            "Last preview kept"
+                        } else {
+                            "Preview failed"
+                        };
                         p.pdf_note = Some(
                             format!(
-                                "Last preview kept · {}",
+                                "{hint} · {}",
                                 msg.lines()
                                     .take(3)
                                     .collect::<Vec<_>>()

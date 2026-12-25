@@ -75,6 +75,9 @@ jobs:
           $tag="v$($info.version)-r$env:GITHUB_RUN_ID"
           ./builder/Package.ps1 -Tag $tag -Builder $env:BUILDER_COMMIT
           "tag=$tag" >> $env:GITHUB_OUTPUT
+      - name: Test table, image, outline and preview tools
+        shell: pwsh
+        run: ./tests/Tools.ps1
       - name: Check public HTTPS feed using the packaged Manager
         shell: pwsh
         run: |
