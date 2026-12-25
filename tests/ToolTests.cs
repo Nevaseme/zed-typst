@@ -45,6 +45,15 @@ namespace TypstTools {
             var pdf=Manuscript.Compile(file,root,false,false);
             Assert(File.Exists(pdf)&&File.ReadAllBytes(pdf).Take(4).SequenceEqual(new byte[]{37,80,68,70}),"PDF");
             Assert(Manuscript.Compile(file,root,false,false)==pdf,"Cache miss");
+            var exported=Path.Combine(root,"export.pdf");
+            Program.ExportPdf(pdf,exported);
+            Program.ExportPdf(pdf,exported);
+            Assert(File.ReadAllBytes(pdf).SequenceEqual(File.ReadAllBytes(exported)),"PDF export");
+            try{Program.ExportPdf(pdf,file);throw new Exception("Allowed overwrite of source");}catch(InvalidDataException){}
+            var serializer=new System.Web.Script.Serialization.JavaScriptSerializer();
+            var edit=serializer.Deserialize<string[]>(Manuscript.EditablePdf(file,root,false));
+            var saved=new Manuscript(file,root,false).SourceIndex();
+            Assert(edit[0]==pdf && saved.Contains(edit[1]) && saved.Contains(Path.GetFileName(chapter)),"Editable PDF source index");
             var page=Manuscript.Compile(file,root,false,false,2);
             var png=new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<object[]>(page);
             Assert((int)png[1]==2&&(int)png[2]==2&&File.Exists((string)png[0]),"Paged preview");
@@ -58,6 +67,7 @@ namespace TypstTools {
             Assert(!Directory.GetDirectories(Program.Cache,"draft-*").Any(),"Draft cleanup");
             Assert(File.ReadAllText(file)==main&&File.ReadAllText(chapter)==source,"Original changed");
             File.AppendAllText(chapter,"\nChanged\n");
+            Assert(!new Manuscript(file,root,false).SourceIndex().Contains(edit[1]),"Stale editable PDF");
             Assert(Manuscript.Compile(file,root,false,false)!=pdf,"Stale chapter");
             File.AppendAllText(chapter,"\n#panic(\"invalid\")\n");
             bool failed=false;try{Manuscript.Compile(file,root,false,false);}catch(InvalidDataException){failed=true;}

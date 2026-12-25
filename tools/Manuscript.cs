@@ -36,6 +36,16 @@ namespace TypstTools {
             this.root=root;
             Scan(file,0);
         }
+        internal string SourceIndex(){
+            return new JavaScriptSerializer().Serialize(new object[]{Program.Hash(stamp.ToString()),sources.Keys.ToArray()});
+        }
+        internal static string EditablePdf(string file,string root,bool force){
+            var before=Program.Hash(new Manuscript(file,root,false).stamp.ToString());
+            var pdf=Compile(file,root,false,force);
+            Program.Check(before==Program.Hash(new Manuscript(file,root,false).stamp.ToString()),
+                "コンパイル中に原稿が変わりました。再読み込みしてください。");
+            return new JavaScriptSerializer().Serialize(new object[]{pdf,before});
+        }
         // Ignore quoted strings, comments and raw examples when walking delimiters.
         static int Skip(string text,int i){
             char c=text[i];

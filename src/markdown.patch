@@ -1,0 +1,229 @@
+--- a/crates/markdown/Cargo.toml
++++ b/crates/markdown/Cargo.toml
+@@ -19,6 +19,10 @@
+ ]
+
+ [dependencies]
++ratex-render = { version = "=0.1.16", features = ["embed-fonts"] }
++ratex-layout = "=0.1.16"
++ratex-parser = "=0.1.16"
++ratex-types = "=0.1.16"
+ anyhow.workspace = true
+ base64.workspace = true
+ collections.workspace = true
+--- a/crates/markdown_preview/src/markdown_preview_view.rs
++++ b/crates/markdown_preview/src/markdown_preview_view.rs
+@@ -396,6 +396,7 @@
+                     MarkdownOptions {
+                         parse_html: true,
+                         render_mermaid_diagrams: true,
++                        render_math: true,
+                         parse_heading_slugs: true,
+                         render_metadata_blocks: true,
+                         ..Default::default()
+--- a/crates/markdown/src/parser.rs
++++ b/crates/markdown/src/parser.rs
+@@ -278,6 +278,16 @@
+     parse_html: bool,
+     parse_heading_slugs: bool,
+     parse_metadata_blocks: bool,
++) -> ParsedMarkdownData {
++    parse_with_math(text, parse_html, parse_heading_slugs, parse_metadata_blocks, None)
++}
++
++pub(crate) fn parse_with_math(
++    text: &str,
++    parse_html: bool,
++    parse_heading_slugs: bool,
++    parse_metadata_blocks: bool,
++    mut math: Option<&mut crate::markdown_math::Batch>,
+ ) -> ParsedMarkdownData {
+     let mut state = ParseState::default();
+     let mut language_names = HashSet::default();
+@@ -311,7 +321,13 @@
+         }
+     }
+     let body_start = frontmatter.last().map_or(0, |(_, range)| range.end);
+-    let parser = Parser::new_ext(&text[body_start..], PARSE_OPTIONS);
++    let mut options = PARSE_OPTIONS;
++    if math.is_some() && text[body_start..].contains('$') {
++        options.insert(Options::ENABLE_MATH);
++    }
++    let body = crate::math_delimiters::protect_prices(&text[body_start..], options);
++    let masked = matches!(body, std::borrow::Cow::Owned(_));
++    let parser = Parser::new_ext(&body, options);
+     let mut link_definition_spans = parser
+         .reference_definitions()
+         .iter()
+@@ -323,7 +339,10 @@
+         .chain(
+             parser
+                 .into_offset_iter()
+-                .map(|(event, range)| (event, range.start + body_start..range.end + body_start)),
++                .map(|(event, range)| {
++                    let event = if masked { crate::math_delimiters::restore_price(event) } else { event };
++                    (event, range.start + body_start..range.end + body_start)
++                }),
+         )
+         .peekable();
+     while let Some((pulldown_event, range)) = parser.next() {
+@@ -407,6 +426,11 @@
+                         let code_block_source = &text[range.clone()];
+                         let content_range = extract_code_block_content_range(code_block_source);
+                         let is_fenced_closed = content_range.end < code_block_source.len();
++                        if is_fenced_closed && info.trim() == "math"
++                            && let Some(batch) = math.as_deref_mut()
++                        {
++                            batch.record(range.start, &code_block_source[content_range.clone()], true);
++                        }
+                         let content_range =
+                             content_range.start + range.start..content_range.end + range.start;
+
+@@ -728,7 +752,15 @@
+             pulldown_cmark::Event::TaskListMarker(checked) => {
+                 state.push_event(range, MarkdownEvent::TaskListMarker(checked))
+             }
+-            pulldown_cmark::Event::InlineMath(_) | pulldown_cmark::Event::DisplayMath(_) => {}
++            pulldown_cmark::Event::InlineMath(ref tex)
++            | pulldown_cmark::Event::DisplayMath(ref tex) => {
++                if let Some(batch) = math.as_deref_mut() {
++                    let display = matches!(pulldown_event, pulldown_cmark::Event::DisplayMath(_));
++                    batch.record(range.start, tex, display);
++                }
++                // Preserve the raw source for copy, search, and incomplete TeX.
++                state.push_event(range, MarkdownEvent::Text);
++            }
+         }
+     }
+
+--- a/crates/markdown/src/markdown.rs
++++ b/crates/markdown/src/markdown.rs
+@@ -1,4 +1,6 @@
+ pub mod html;
++mod markdown_math;
++mod math_delimiters;
+ mod mermaid;
+ pub mod parser;
+ mod path_range;
+@@ -538,6 +540,7 @@
+     pub parse_links_only: bool,
+     pub parse_html: bool,
+     pub render_mermaid_diagrams: bool,
++    pub render_math: bool,
+     pub parse_heading_slugs: bool,
+     pub render_metadata_blocks: bool,
+     /// Defers parsing until the first [`MarkdownElement`] layout or [`Markdown::ensure_parsed`].
+@@ -710,10 +713,20 @@
+     ) -> Self {
+         let focus_handle = cx.focus_handle();
+
+-        let theme_subscription = if options.render_mermaid_diagrams {
++        if options.render_math {
++            cx.on_release(|this: &mut Self, cx| {
++                if let Some(sheet) = &this.parsed_markdown.math {
++                    sheet.release_except(None, cx);
++                }
++            }).detach();
++        }
++        let theme_subscription = if options.render_mermaid_diagrams || options.render_math {
+             Some(
+                 cx.observe_global::<theme::GlobalTheme>(|this: &mut Self, cx| {
+                     this.invalidate_mermaid_cache(cx);
++                    if this.options.render_math && (this.parsed_markdown.math.is_some() || this.pending_parse.is_some()) {
++                        this.parse(cx);
++                    }
+                 }),
+             )
+         } else {
+@@ -1270,6 +1283,9 @@
+             self.pending_parse.take();
+             self.pending_heading_scroll = None;
+             self.pending_autoscroll = None;
++            if let Some(sheet) = &self.parsed_markdown.math {
++                sheet.release_except(None, cx);
++            }
+             self.parsed_markdown = Arc::new(ParsedMarkdown {
+                 source: self.source.clone(),
+                 ..Default::default()
+@@ -1291,6 +1307,8 @@
+
+     fn start_background_parse(&self, cx: &Context<Self>) -> Task<()> {
+         let source = self.source.clone();
++        let mut math = (self.options.render_math && (source.contains('$') || source.contains("math")))
++            .then(|| markdown_math::Batch::new(self.parsed_markdown.math.clone(), cx));
+         let should_parse_links_only = self.options.parse_links_only;
+         let should_parse_html = self.options.parse_html;
+         let should_render_mermaid_diagrams = self.options.render_mermaid_diagrams;
+@@ -1311,6 +1329,7 @@
+                         html_blocks: BTreeMap::default(),
+                         metadata_blocks: BTreeMap::default(),
+                         mermaid_diagrams: BTreeMap::default(),
++                        math: None,
+                         heading_slugs: HashMap::default(),
+                         footnote_definitions: HashMap::default(),
+                         link_definition_spans: Arc::default(),
+@@ -1321,12 +1340,14 @@
+                 );
+             }
+
+-            let parsed = parse_markdown_with_options(
++            let parsed = parser::parse_with_math(
+                 &source,
+                 should_parse_html,
+                 should_parse_heading_slugs,
+                 should_parse_metadata_blocks,
++                math.as_mut(),
+             );
++            let math = math.and_then(markdown_math::Batch::finish);
+             let events = parsed.events;
+             let language_names = parsed.language_names;
+             let paths = parsed.language_paths;
+@@ -1408,6 +1429,7 @@
+                 html_blocks,
+                 metadata_blocks,
+                 mermaid_diagrams,
++                math,
+                 heading_slugs,
+                 footnote_definitions,
+                 link_definition_spans: Arc::from(link_definition_spans),
+@@ -1422,6 +1444,9 @@
+             let (parsed, images_by_source_offset) = parsed.await;
+
+             this.update(cx, |this, cx| {
++                if let Some(sheet) = &this.parsed_markdown.math {
++                    sheet.release_except(parsed.math.as_deref(), cx);
++                }
+                 this.parsed_markdown = Arc::new(parsed);
+                 this.images_by_source_offset = images_by_source_offset;
+                 if this.active_root_block.is_some_and(|block_index| {
+@@ -1565,6 +1590,7 @@
+     pub(crate) html_blocks: BTreeMap<usize, html::html_parser::ParsedHtmlBlock>,
+     pub(crate) metadata_blocks: BTreeMap<usize, ParsedMetadataBlock>,
+     pub(crate) mermaid_diagrams: BTreeMap<usize, ParsedMarkdownMermaidDiagram>,
++    math: Option<Arc<markdown_math::Sheet>>,
+     pub heading_slugs: HashMap<SharedString, usize>,
+     pub footnote_definitions: HashMap<SharedString, usize>,
+     pub(crate) link_definition_spans: Arc<[Range<usize>]>,
+@@ -2951,6 +2977,11 @@
+                             );
+                         }
+                         MarkdownTag::CodeBlock { kind, .. } => {
++                            if let Some(eq) = parsed_markdown.math.as_ref().and_then(|m| m.get(range.start)) {
++                                eq.push(&mut builder, range.clone(), true, window);
++                                rendered_mermaid_block = true;
++                                continue;
++                            }
+                             if render_mermaid_diagrams
+                                 && let Some(mermaid_diagram) =
+                                     parsed_markdown.mermaid_diagrams.get(&range.start)
+@@ -3497,6 +3528,10 @@
+                     _ => log::debug!("unsupported markdown tag end: {:?}", tag),
+                 },
+                 MarkdownEvent::Text => {
++                    if let Some(eq) = parsed_markdown.math.as_ref().and_then(|m| m.get(range.start)) {
++                        eq.push(&mut builder, range.clone(), false, window);
++                        continue;
++                    }
+                     let text = &parsed_markdown.source[range.clone()];
+                     if let Some(current_code_block_text) = &mut current_code_block_text {
+                         current_code_block_text.push_str(text);

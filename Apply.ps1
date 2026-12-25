@@ -31,6 +31,7 @@ $manifest = Read-Original 'crates/zed/Cargo.toml'
 $deps = @'
 lsp.workspace = true
 raw-window-handle = "0.6"
+typst-syntax = "=0.15.1"
 wry = { version = "=0.57.1", default-features = false }
 '@
 $manifest = Add-At $manifest "[target.'cfg(target_os = ""windows"")'.dependencies]" ($lf + $deps)
@@ -59,5 +60,22 @@ Write-IfDifferent $toolbarName $toolbar
 Write-IfDifferent 'crates/zed/src/typst_preview.rs' (Get-Content -LiteralPath "$PSScriptRoot/src/typst_preview.rs" -Raw)
 Write-IfDifferent 'crates/zed/src/typst_zoom.js' (Get-Content -LiteralPath "$PSScriptRoot/src/zoom.js" -Raw)
 Write-IfDifferent 'crates/zed/src/typst_tools.rs' (Get-Content -LiteralPath "$PSScriptRoot/src/typst_tools.rs" -Raw)
-Write-Host "Applied Typst preview to $Source"
+$mathPatch = Join-Path $PSScriptRoot 'src\markdown.patch'
+git -C $Source apply --check $mathPatch
+if ($LASTEXITCODE) { throw 'Upstream Markdown changed. Review src/markdown.patch before publishing.' }
+git -C $Source apply $mathPatch
+if ($LASTEXITCODE) { throw 'Could not apply Markdown preview patch' }
+foreach ($module in @('zed','markdown')) {
+    $names = if ($module -eq 'zed') {
+        'pdf_edit.rs','pdf_source.rs','pdf_edit.html','pdf_edit.js'
+    } else {
+        'markdown_math.rs','math_raster.rs','math_delimiters.rs'
+    }
+    foreach ($name in $names) {
+        $rel = "crates/$module/src/$name"
+        if (Test-Path -LiteralPath "$Source/$rel") { throw "Upstream already has $rel" }
+        Write-IfDifferent $rel (Get-Content -LiteralPath "$PSScriptRoot/src/$name" -Raw)
+    }
+}
+Write-Host "Applied Typst and Markdown previews to $Source"
 & "$PSScriptRoot\builder\DrawIcon.ps1" -IconPath "$Source\crates\zed\resources\windows\app-icon-dev.ico" -PngPath "$Source\crates\zed\resources\app-icon-dev.png"

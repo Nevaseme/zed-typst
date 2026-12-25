@@ -36,8 +36,16 @@ for f in ("app/Zed.exe","app/bin/zed.exe","app/x64/OpenConsole.exe","app/conpty.
     if f.endswith('DEPENDENCIES-NOTICE.txt'):add(f,root/f)
     else:add(f,core/f)
 if (core/"app/WebView2Loader.dll").exists():add("app/WebView2Loader.dll",core/"app/WebView2Loader.dll")
-for f in ("conpty-LICENSE.txt","conpty-NOTICE.md.txt","tinymist-LICENSE.txt","tree-sitter-typst-LICENSE.txt","typst-zed-LICENSE.txt"):
+for f in ("conpty-LICENSE.txt","conpty-NOTICE.md.txt","tinymist-LICENSE.txt","tree-sitter-typst-LICENSE.txt","typst-zed-LICENSE.txt","ratex-LICENSE.txt"):
     add("licenses/"+f,root/"licenses"/f)
+require(sha(tools/"pdfjs.tgz")=="7461aefcd27c4ef0dd76f9ca5760f09466eb6b3f934432670c12132e7b3d6faa","PDF.js checksum")
+with tarfile.open(tools/"pdfjs.tgz") as archive:
+    for name in ("pdf.min.mjs","pdf.worker.min.mjs","LICENSE"):
+        member=archive.getmember("package/"+("" if name=="LICENSE" else "build/")+name)
+        require(member.isfile(),"PDF.js file")
+        p=tools/("pdfjs-"+name)
+        p.write_bytes(archive.extractfile(member).read())
+        add("licenses/pdfjs-LICENSE.txt" if name=="LICENSE" else "app/pdfjs/"+name,p)
 manager="Zed-Typst-Manager.exe"
 shutil.copyfile(root/"out"/manager,dest/manager)
 add(manager,dest/manager)
@@ -57,14 +65,16 @@ for fn in ("editor-sources.zip","dependency-sources.zip"):
         require(z.testzip() is None,"Damaged "+fn)
         if fn.startswith("editor"):
             require(hashlib.sha256(z.read("editor/Cargo.lock")).hexdigest()==build["cargoLockSha256"],"Lock mismatch")
-            for name in ["editor/crates/zed/src/typst_preview.rs","editor/crates/zed/src/typst_zoom.js","editor/crates/zed/src/typst_tools.rs"]:
+            modules=["editor/crates/zed/src/"+f for f in ("typst_preview.rs","typst_zoom.js","typst_tools.rs","pdf_edit.rs","pdf_source.rs","pdf_edit.js","pdf_edit.html")]
+            modules+=["editor/crates/markdown/src/"+f for f in ("markdown_math.rs","math_delimiters.rs","math_raster.rs")]
+            for name in modules:
                 require(name in z.namelist(),"Missing preview source")
                 require(z.read(name).replace(b"\r\n",b"\n")== (root/"src"/Path(name).name.replace("typst_zoom.js","zoom.js")).read_bytes().replace(b"\r\n",b"\n"),"Rebuild the editor after changing preview sources")
     shutil.copyfile(core/fn,dest/fn)
 require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",args.manager_version),"Manager version format")
 add("app/TypstTools.exe",root/"out/TypstTools.exe")
 build.update(tag=args.tag,builderCommit=args.builder,managerVersion=args.manager_version,
-             runtime={"tinymist":"0.15.14","typst":"0.2.2"})
+             runtime={"tinymist":"0.15.14","typst":"0.2.2","pdfjs":"6.5.438"})
 (dest/"BUILD.json").write_text(json.dumps(build,indent=2)+"\n",encoding="utf-8")
 manifest={"version":ver,"tag":args.tag,"commit":build["commit"],"protocol":1,
           "files":{name:sha(p) for name,p in sorted(files.items())}}

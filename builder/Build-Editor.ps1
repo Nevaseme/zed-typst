@@ -60,9 +60,10 @@ if(!$pr.WaitForExit(90000)){throw 'Action validation timed out'}
 $pr.WaitForExit()
 if($pr.ExitCode){throw 'Cannot launch editor'}
 $actions=Get-Content "$build\actions.json" -Raw
-foreach($a in 'OpenPreviewToTheSide','TogglePreviewSync','RefreshPreview','TogglePreviewWindow','PreviewPdf','PreviewDraft','ToggleLowMemory','InsertTable','OptimizeImage','DocumentOutline'){
+foreach($a in 'OpenPreviewToTheSide','TogglePreviewSync','RefreshPreview','TogglePreviewWindow','PreviewPdf','EditPdf','PreviewDraft','ToggleLowMemory','InsertTable','OptimizeImage','DocumentOutline'){
     if(!$actions.Contains("typst::$a")){throw "Missing preview action $a"}
 }
+& "$root\tests\Preview.ps1"
 python "$PSScriptRoot\sources.py" --version $Version
 if($LASTEXITCODE){throw 'Source and license collection failed'}
 foreach($file in 'editor-sources.zip','dependency-sources.zip','BUILD.json'){Copy-Item "$build\source-bundle\$file" $stage}

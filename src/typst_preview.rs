@@ -38,6 +38,8 @@ actions!(
         TogglePreviewWindow,
         /// Build a searchable PDF from saved files.
         PreviewPdf,
+        /// Correct literal text on a compiled PDF and save the Typst source.
+        EditPdf,
         /// Build a draft PDF with placeholders for heavy figures.
         PreviewDraft,
         /// Switch between a one-shot compiler and the live server.
@@ -791,3 +793,4 @@ impl Render for Preview {
 }
 
 include!("typst_tools.rs");
+include!("pdf_edit.rs");

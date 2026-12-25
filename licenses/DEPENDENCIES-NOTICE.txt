@@ -11,6 +11,11 @@ Use the tag in package.json to access the corresponding source for this copy.
 Download editor-sources.zip and dependency-sources.zip from the same release.
 See LICENSE-GPL, LICENSE-APACHE, RUST-PACKAGES.tsv, dependency-notices.zip.
 
+Markdown math uses RaTeX 0.1.16 (MIT, ratex-LICENSE.txt) and the KaTeX fonts
+(SIL OFL 1.1, see ratex-katex-fonts in dependency-notices.zip).
+PDF editing uses PDF.js 6.5.438 (Apache-2.0, pdfjs-LICENSE.txt).
+https://github.com/mozilla/pdf.js/tree/v6.5.438
+
 Tinymist 0.15.14: https://github.com/Myriad-Dreamin/tinymist/tree/v0.15.14
 Typst 0.2.2 extension: https://github.com/weethet/typst.zed
 Typst grammar: https://github.com/uben0/tree-sitter-typst/tree/abe60cbed7986ee475d93f816c1be287f220c5d8

@@ -6,6 +6,7 @@ use project::trusted_worktrees::TrustedWorktrees;
 enum Mode {
     Live,
     Pdf,
+    Edit,
     Draft,
     Page,
 }
@@ -209,6 +210,7 @@ fn tools_init(cx: &mut App) {
             w,
             c
         ));
+        preview_action!(EditPdf, |v: &mut Preview, w, c| v.switch(Mode::Edit, w, c));
         preview_action!(PreviewDraft, |v: &mut Preview, w, c| v.switch(
             Mode::Draft,
             w,
@@ -229,6 +231,7 @@ fn hwnd(win: &Window) -> Result<isize> {
 // The cache belongs to this page, so navigating drops the previous decoded image.
 enum PrintedOutput {
     Pdf(Surface),
+    Editable(Surface, smol::channel::Receiver<String>, String),
     Page(PathBuf, u32, u32),
 }
 struct PrintedPage(PathBuf);
@@ -413,7 +416,7 @@ impl Preview {
             .find(|e| source(e, cx).as_ref() == Some(&self.root))
     }
     fn tool(&mut self, kind: &'static str, win: &mut Window, cx: &mut Context<Self>) {
-        let editor = if kind == "outline" {
+        let editor = if matches!(kind, "outline" | "export-pdf") {
             self.root_editor(cx)
         } else {
             self.editor.upgrade()
@@ -436,6 +439,27 @@ impl Preview {
                 Button::new(name, name)
                     .toggle_state(self.mode == mode)
                     .on_click(cx.listener(move |p, _, w, cx| p.switch(mode, w, cx))),
+            );
+        }
+        if matches!(self.mode, Mode::Pdf | Mode::Edit) {
+            row = row.child(
+                Button::new("edit-pdf", "Edit")
+                    .toggle_state(self.mode == Mode::Edit)
+                    .on_click(cx.listener(|p, _, win, cx| {
+                        let next = if p.mode == Mode::Edit {
+                            Mode::Pdf
+                        } else {
+                            Mode::Edit
+                        };
+                        p.switch(next, win, cx);
+                    })),
+            );
+        }
+        if matches!(self.mode, Mode::Pdf | Mode::Edit) {
+            row = row.child(
+                Button::new("export-pdf", "Save PDF")
+                    .disabled(self.pdf_job.is_some() || self.failed)
+                    .on_click(cx.listener(|p, _, win, cx| p.tool("export-pdf", win, cx))),
             );
         }
         row = row.child(
@@ -587,6 +611,9 @@ impl Preview {
                 self.resume(cx);
             }
         }
+        if mode == Mode::Edit {
+            self.page = 1;
+        }
         self.mode = mode;
         self.generation = 0;
         self.pdf_note = None;
@@ -626,6 +653,7 @@ impl Preview {
         let mode = self.mode;
         let page = self.page;
         let kind = match mode {
+            Mode::Edit => "edit-pdf".to_owned(),
             Mode::Draft => "draft".to_owned(),
             Mode::Page => format!("page-{page}"),
             _ => "pdf".to_owned(),
@@ -667,18 +695,26 @@ impl Preview {
                     );
                     return Ok(PrintedOutput::Page(file, index, total));
                 }
-                let file = PathBuf::from(out.trim());
+                let (file, stamp): (PathBuf, String) = if mode == Mode::Edit {
+                    serde_json::from_str(&out)?
+                } else {
+                    (PathBuf::from(out.trim()), String::new())
+                };
                 ensure!(
                     file.is_absolute() && file.extension().is_some_and(|t| t == "pdf"),
                     "Invalid PDF output"
                 );
-                let url = url::Url::from_file_path(file)
+                let url = url::Url::from_file_path(&file)
                     .map_err(|_| anyhow::anyhow!("Invalid PDF path"))?;
                 let handle = owner
                     .update(cx, |_, win, _| {
                         HasWindowHandle::window_handle(win).ok().map(|h| h.as_raw())
                     })?
                     .context("Window closed")?;
+                if mode == Mode::Edit {
+                    let (surface, rx) = Surface::editable(handle, file, page)?;
+                    return Ok(PrintedOutput::Editable(surface, rx, stamp));
+                }
                 Surface::at_url(
                     handle,
                     url.to_string(),
@@ -707,6 +743,12 @@ impl Preview {
                         p.mount_page(file, index, total, cx);
                         p.pdf_note =
                             Some("Low RAM · save to update · Live restores Tinymist".into());
+                    }
+                    Ok(PrintedOutput::Editable(surface, rx, stamp)) => {
+                        p.failed = false;
+                        p.mount(surface, cx);
+                        p.pdf_note = None;
+                        p.listen_pdf(rx, path, root, stamp, win, cx);
                     }
                     Ok(PrintedOutput::Pdf(surface)) => {
                         p.failed = false;
