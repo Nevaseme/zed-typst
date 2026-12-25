@@ -1,0 +1,74 @@
+name: Measure Rust build cache
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: measure-rust-cache
+  cancel-in-progress: false
+env:
+  SCCACHE_GHA_ENABLED: "on"
+  SCCACHE_GHA_VERSION: zt-bench-${{ github.run_id }}-${{ github.run_attempt }}
+  RUSTC_WRAPPER: sccache
+jobs:
+  cold:
+    if: github.ref == 'refs/heads/main' && github.repository == 'Nevaseme/zed-typst'
+    runs-on: windows-2025
+    timeout-minutes: 180
+    outputs:
+      version: ${{ steps.stable.outputs.version }}
+      commit: ${{ steps.stable.outputs.commit }}
+      seconds: ${{ steps.cargo.outputs.seconds }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: stable
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=$(gh api repos/zed-industries/zed/releases/latest --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          commit=$(gh api "repos/zed-industries/zed/commits/$tag" --jq .sha)
+          [[ "$commit" =~ ^[a-f0-9]{40}$ ]]
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
+        with:
+          version: v0.23.0
+      - id: cargo
+        shell: pwsh
+        env:
+          ZT_VERSION: ${{ steps.stable.outputs.version }}
+          ZT_COMMIT: ${{ steps.stable.outputs.commit }}
+        run: ./builder/Build-Editor.ps1 -Version $env:ZT_VERSION -Commit $env:ZT_COMMIT -Jobs 3 -MeasureOnly
+  warm:
+    needs: cold
+    runs-on: windows-2025
+    timeout-minutes: 180
+    env:
+      SCCACHE_GHA_RW_MODE: READ_ONLY
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
+        with:
+          version: v0.23.0
+      - id: cargo
+        shell: pwsh
+        env:
+          ZT_VERSION: ${{ needs.cold.outputs.version }}
+          ZT_COMMIT: ${{ needs.cold.outputs.commit }}
+        run: ./builder/Build-Editor.ps1 -Version $env:ZT_VERSION -Commit $env:ZT_COMMIT -Jobs 3 -MeasureOnly
+      - name: Compare both builds
+        shell: pwsh
+        env:
+          COLD: ${{ needs.cold.outputs.seconds }}
+          WARM: ${{ steps.cargo.outputs.seconds }}
+        run: |
+          $saved = [math]::Round(([double]$env:COLD - [double]$env:WARM), 1)
+          "Cold $env:COLD s / warm $env:WARM s / difference $saved s" >> $env:GITHUB_STEP_SUMMARY
+          "Compare with the uncached Build editor job on the same Zed and distribution commits." >> $env:GITHUB_STEP_SUMMARY

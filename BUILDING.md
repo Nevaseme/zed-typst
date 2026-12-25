@@ -8,8 +8,10 @@ Windows x64、PowerShell 7、Git、Python 3.11 以降、Rustup、Visual Studio �
 
 ```powershell
 $b = Get-Content ./BUILD.json -Raw | ConvertFrom-Json
+python tests/test_core.py
 ./builder/Build-Editor.ps1 -Version $b.version -Commit $b.commit
 ./builder/Package.ps1 -Tag $b.tag -Builder $b.builderCommit
+python builder/core.py check-package
 ./tests/Tools.ps1
 ./tests/Install.ps1
 ```
@@ -18,9 +20,21 @@ $b = Get-Content ./BUILD.json -Raw | ConvertFrom-Json
 
 ## GitHub Actions
 
-[Build editor](.github/workflows/build.yml) は毎日 01:23、09:23、17:23 UTC に Zed 安定版を確認します。新版を検出した場合と手動実行時に Windows でビルドします。
+[Build editor](.github/workflows/build.yml) は main への push、毎日 01:23、09:23、17:23 UTC、手動実行時に Zed 安定版と最新の配布版を比較します。
 
-[Publish Windows release](.github/workflows/publish.yml) はビルド成功後に Manager と本体を梱包し、導入・更新・切り戻しをテストします。GitHub のファイルハッシュを照合後に公開します。Manager のみの変更では、保存期間内の成功したビルドの実行 ID を `build_id` に指定して再梱包できます。
+| 変更内容 | 処理 |
+| --- | --- |
+| Zed の版・コミット、Rust コード、パッチ、本体のビルド手順 | 本体をビルド |
+| Manager、TypstTools、`preview/` の HTML・JavaScript、パッケージ作成手順 | 公開済みの本体と対応ソースを再利用して再梱包 |
+| ビルド入力に変更なし | 公開せず終了 |
+
+判定対象は [builder/core.py](builder/core.py) の `EDITOR_INPUTS` と `PACKAGE_INPUTS` です。初回や互換性を確認できない場合は本体をビルドします。手動実行の `force` で再ビルドを指定できます。
+
+[Publish Windows release](.github/workflows/publish.yml) は再利用時に変更不可のリリースタグを指定し、GitHub のハッシュと `BUILD.json` の各ファイルのハッシュを照合します。公開前に新しい ZIP からの本体の復元、導入・更新・切り戻しをテストします。手動で再梱包する場合は保存期間内の成功したビルドの実行 ID を `build_id` に指定できます。
+
+PDF 編集画面とズーム処理は `app/preview-v1/` から読み込みます。Rust と JavaScript 間の通信に互換性のない変更を加える場合は本体側も更新し、両方を同時に配布してください。
+
+[Measure Rust build cache](.github/workflows/cache-benchmark.yml) は手動計測専用です。同じソースを別々の Windows ランナーでビルドし、sccache の初回と再利用時を計測します。同じコミットの Build editor の Cargo 所要時間がキャッシュなしの比較対象です。計測で作った本体は公開しません。
 
 互換性の問題でビルドやテストが失敗した場合は、前のリリースを維持します。配布先のリポジトリ ID は固定です。公開には GitHub の immutable releases を有効にします。
 

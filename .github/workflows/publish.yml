@@ -26,6 +26,7 @@ jobs:
     outputs:
       run: ${{ steps.verify.outputs.run }}
       builder: ${{ steps.verify.outputs.builder }}
+      release: ${{ steps.verify.outputs.release }}
     steps:
       - id: verify
         name: Accept only this repository's trusted stable build
@@ -37,10 +38,21 @@ jobs:
           [[ "$BUILD_ID" =~ ^[0-9]+$ ]]
           base="repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_ID"
           gh api "$base" > run.json
-          jq -e '.head_repository.id == 1510311169 and .head_branch == "main" and .path == ".github/workflows/build.yml" and .conclusion == "success" and (.event == "workflow_dispatch" or .event == "schedule")' run.json
-          if ! gh api "$base/artifacts" | jq -e '[.artifacts[] | select(.name=="editor-core" and .expired==false)] | length==1'; then
+          jq -e '.head_repository.id == 1510311169 and .head_branch == "main" and .path == ".github/workflows/build.yml" and .conclusion == "success" and (.event == "workflow_dispatch" or .event == "schedule" or .event == "push")' run.json
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run && "$(jq -r .head_sha run.json)" != "$GITHUB_SHA" ]]; then
+            echo "A newer main commit superseded this build."; exit 0
+          fi
+          gh api "$base/artifacts" > artifacts.json
+          routes=$(jq '[.artifacts[] | select(.expired==false) | .name | select(.=="editor-core" or startswith("reuse-"))]' artifacts.json)
+          if [[ "$(jq length <<< "$routes")" == 0 ]]; then
             if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then exit 1; fi
             echo "No new editor was built."; exit 0
+          fi
+          [[ "$(jq length <<< "$routes")" == 1 ]]
+          artifact=$(jq -r '.[0]' <<< "$routes")
+          if [[ "$artifact" != editor-core ]]; then
+            [[ "$artifact" =~ ^reuse-v[0-9]+\.[0-9]+\.[0-9]+-r[1-9][0-9]{0,16}$ ]]
+            echo "release=${artifact#reuse-}" >> "$GITHUB_OUTPUT"
           fi
           echo "run=$BUILD_ID" >> "$GITHUB_OUTPUT"
           echo "builder=$(jq -r .head_sha run.json)" >> "$GITHUB_OUTPUT"
@@ -59,11 +71,26 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: needs.authorize.outputs.release == ''
         with:
           name: editor-core
           path: out/core
           github-token: ${{ github.token }}
           run-id: ${{ needs.authorize.outputs.run }}
+      - name: Recover matching editor and sources from an immutable release
+        if: needs.authorize.outputs.release != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS_TAG: ${{ needs.authorize.outputs.release }}
+        run: python builder/core.py restore $env:PREVIOUS_TAG
+      - name: Check preview assets
+        shell: pwsh
+        run: |
+          node --check preview/zoom.js
+          if ($LASTEXITCODE) { throw 'Invalid zoom script' }
+          Get-Content -Raw -Encoding utf8 preview/pdf_edit.js | node --input-type=module --check
+          if ($LASTEXITCODE) { throw 'Invalid PDF script' }
       - id: package
         shell: pwsh
         env:
@@ -75,6 +102,8 @@ jobs:
           $tag="v$($info.version)-r$env:GITHUB_RUN_ID"
           ./builder/Package.ps1 -Tag $tag -Builder $env:BUILDER_COMMIT
           "tag=$tag" >> $env:GITHUB_OUTPUT
+      - name: Verify editor recovery from the assembled release
+        run: python builder/core.py check-package
       - name: Test table, image, outline and preview tools
         shell: pwsh
         run: ./tests/Tools.ps1
@@ -120,6 +149,9 @@ jobs:
           [[ "$TAG" == "v$version-r$GITHUB_RUN_ID" ]]
           upstream=$(gh api repos/zed-industries/zed/commits/v"$version" --jq .sha)
           [[ "$upstream" == "$(jq -r .commit BUILD.json)" ]]
+          latest_stable=$(gh api repos/zed-industries/zed/releases/latest --jq .tag_name)
+          [[ "$latest_stable" == "v$version" ]]
+          [[ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" == "$GITHUB_SHA" ]]
           previous=$(gh api "repos/$GH_REPO/releases" --jq '[.[] | select(.draft==false and .prerelease==false)][0].tag_name // ""')
           if [[ -n "$previous" ]]; then
             [[ "$previous" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-r([0-9]+)$ ]]

@@ -1,6 +1,13 @@
 name: Build editor
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
+    inputs:
+      force:
+        type: boolean
+        description: Rebuild the editor even if a matching release exists
+        default: false
   schedule:
     - cron: "23 1,9,17 * * *"
 permissions:
@@ -15,11 +22,17 @@ jobs:
     outputs:
       version: ${{ steps.stable.outputs.version }}
       commit: ${{ steps.stable.outputs.commit }}
-      needed: ${{ steps.stable.outputs.needed }}
+      route: ${{ steps.stable.outputs.route }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check build routing and release verification
+        run: python3 tests/test_core.py
       - id: stable
         env:
           GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
         run: |
           set -eu
           tag=$(gh api repos/zed-industries/zed/releases/latest --jq 'select(.draft==false and .prerelease==false) | .tag_name')
@@ -28,15 +41,20 @@ jobs:
           [[ "$commit" =~ ^[a-f0-9]{40}$ ]]
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
-          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq '[.[] | select(.draft==false and .prerelease==false)][0].tag_name // ""')
-          if [[ "$GITHUB_EVENT_NAME" == schedule && "$latest" == "$tag"-r* ]]; then
-            echo "needed=no" >> "$GITHUB_OUTPUT"
-          else
-            echo "needed=yes" >> "$GITHUB_OUTPUT"
-          fi
+          extra=()
+          if [[ "$FORCE" == true ]]; then extra+=(--force); fi
+          python3 builder/core.py plan "${tag#v}" "$commit" "${extra[@]}"
+      - name: Record the verified release for packaging
+        if: steps.stable.outputs.route == 'reuse'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: reuse-${{ steps.stable.outputs.release }}
+          path: reuse.txt
+          if-no-files-found: error
+          retention-days: 2
   build:
     needs: check
-    if: needs.check.outputs.needed == 'yes'
+    if: needs.check.outputs.route == 'build'
     runs-on: windows-2025
     timeout-minutes: 295
     steps:
@@ -56,3 +74,9 @@ jobs:
           if-no-files-found: error
           compression-level: 3
           retention-days: 10
+      - name: Keep Cargo timings separate from the release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: cargo-timings
+          path: .build/target/cargo-timings/cargo-timing.html
+          retention-days: 5

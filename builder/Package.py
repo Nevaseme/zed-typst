@@ -1,6 +1,7 @@
 """Assemble the Windows package and the separate, corresponding source downloads."""
 from pathlib import Path
 import argparse, hashlib, json, os, re, shutil, tarfile, zipfile
+import core as editor
 
 root=Path(__file__).resolve().parents[1]
 parser=argparse.ArgumentParser()
@@ -18,6 +19,14 @@ dest=root/"out/release"
 dest.mkdir(parents=True,exist_ok=False)
 tools=root/".build/runtime"
 build=json.loads((core/"BUILD.json").read_text(encoding="utf-8-sig"))
+editor.verify(core, build)
+# Reject placeholder files before the installer test asks Windows to launch them.
+for name in ("app/Zed.exe", "app/bin/zed.exe", "app/x64/OpenConsole.exe", "app/conpty.dll"):
+    with (core / name).open("rb") as exe:
+        require(exe.read(2) == b"MZ", "Missing executable header: " + name)
+        exe.seek(0x3c)
+        exe.seek(int.from_bytes(exe.read(4), "little"))
+        require(exe.read(6) == b"PE\x00\x00\x64\x86", "Expected Windows x64: " + name)
 ver=build["version"]
 require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",ver),"Version format")
 require(re.fullmatch("v"+re.escape(ver)+r"-r[1-9][0-9]{0,16}",args.tag),"Tag and version mismatch")
@@ -36,6 +45,8 @@ for f in ("app/Zed.exe","app/bin/zed.exe","app/x64/OpenConsole.exe","app/conpty.
     if f.endswith('DEPENDENCIES-NOTICE.txt'):add(f,root/f)
     else:add(f,core/f)
 if (core/"app/WebView2Loader.dll").exists():add("app/WebView2Loader.dll",core/"app/WebView2Loader.dll")
+for name in editor.PREVIEW:
+    add("app/preview-v1/"+name,root/"preview"/name)
 for f in ("conpty-LICENSE.txt","conpty-NOTICE.md.txt","tinymist-LICENSE.txt","tree-sitter-typst-LICENSE.txt","typst-zed-LICENSE.txt","ratex-LICENSE.txt"):
     add("licenses/"+f,root/"licenses"/f)
 require(sha(tools/"pdfjs.tgz")=="7461aefcd27c4ef0dd76f9ca5760f09466eb6b3f934432670c12132e7b3d6faa","PDF.js checksum")
@@ -65,15 +76,16 @@ for fn in ("editor-sources.zip","dependency-sources.zip"):
         require(z.testzip() is None,"Damaged "+fn)
         if fn.startswith("editor"):
             require(hashlib.sha256(z.read("editor/Cargo.lock")).hexdigest()==build["cargoLockSha256"],"Lock mismatch")
-            modules=["editor/crates/zed/src/"+f for f in ("typst_preview.rs","typst_zoom.js","typst_tools.rs","pdf_edit.rs","pdf_source.rs","pdf_edit.js","pdf_edit.html")]
+            modules=["editor/crates/zed/src/"+f for f in ("typst_preview.rs","typst_tools.rs","pdf_edit.rs","pdf_source.rs")]
             modules+=["editor/crates/markdown/src/"+f for f in ("markdown_math.rs","math_delimiters.rs","math_raster.rs")]
             for name in modules:
                 require(name in z.namelist(),"Missing preview source")
-                require(z.read(name).replace(b"\r\n",b"\n")== (root/"src"/Path(name).name.replace("typst_zoom.js","zoom.js")).read_bytes().replace(b"\r\n",b"\n"),"Rebuild the editor after changing preview sources")
+                require(z.read(name).replace(b"\r\n",b"\n")== (root/"src"/Path(name).name).read_bytes().replace(b"\r\n",b"\n"),"Rebuild the editor after changing preview sources")
     shutil.copyfile(core/fn,dest/fn)
 require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",args.manager_version),"Manager version format")
 add("app/TypstTools.exe",root/"out/TypstTools.exe")
-build.update(tag=args.tag,builderCommit=args.builder,managerVersion=args.manager_version,
+build.update(tag=args.tag,builderCommit=build.get("builderCommit",args.builder),managerVersion=args.manager_version,
+             packageKey=editor.package_key(build["coreKey"]),
              runtime={"tinymist":"0.15.14","typst":"0.2.2","pdfjs":"6.5.438"})
 (dest/"BUILD.json").write_text(json.dumps(build,indent=2)+"\n",encoding="utf-8")
 manifest={"version":ver,"tag":args.tag,"commit":build["commit"],"protocol":1,

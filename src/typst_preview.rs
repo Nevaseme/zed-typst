@@ -234,6 +234,10 @@ impl HasWindowHandle for Parent {
     }
 }
 
+fn preview_assets() -> std::io::Result<PathBuf> {
+    Ok(std::env::current_exe()?.with_file_name("preview-v1"))
+}
+
 struct Surface {
     view: wry::WebView,
     bounds: Cell<Option<Bounds<Pixels>>>,
@@ -679,7 +683,14 @@ impl Preview {
 
     fn zoom(&self, direction: i32) {
         if let Some(surface) = &self.surface {
-            let script = format!("{}({direction})", include_str!("typst_zoom.js"));
+            static ZOOM: std::sync::OnceLock<std::io::Result<String>> = std::sync::OnceLock::new();
+            let zoom =
+                ZOOM.get_or_init(|| std::fs::read_to_string(preview_assets()?.join("zoom.js")));
+            let Ok(source) = zoom else {
+                log::error!("Could not load preview-v1/zoom.js");
+                return;
+            };
+            let script = format!("{source}({direction})");
             surface.view.evaluate_script(&script).log_err();
         }
     }

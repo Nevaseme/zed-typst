@@ -63,6 +63,13 @@ if((Get-FileHash -LiteralPath $tool).Hash -ne (Get-FileHash -LiteralPath "$base\
 }
 if(!(Test-Path -LiteralPath "$env:ZTM_TEST_ROOT\versions\$first\runtime\tinymist.exe")){throw 'Missing bundled compiler'}
 Write-Output 'PASS installed preview tools and Tinymist'
+foreach($file in 'pdf_edit.html','pdf_edit.js','zoom.js'){
+    $installed="$env:ZTM_TEST_ROOT\versions\$first\app\preview-v1\$file"
+    if((Get-FileHash -LiteralPath $installed).Hash -ne (Get-FileHash -LiteralPath "$base\preview\$file").Hash){
+        throw "Preview asset mismatch: $file"
+    }
+}
+Write-Output 'PASS installed PDF editor and zoom assets'
 $keys="$env:ZTM_TEST_ROOT\data\config\keymap.json"
 function Test-PreviewKeys {
     $map=Get-Content -LiteralPath $keys -Raw|ConvertFrom-Json

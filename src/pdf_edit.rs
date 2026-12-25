@@ -12,6 +12,11 @@ impl Surface {
         use std::borrow::Cow;
         use wry::http::Response;
         let dir = std::env::current_exe()?.with_file_name("pdfjs");
+        let assets = preview_assets()?;
+        ensure!(
+            assets.join("pdf_edit.html").is_file() && assets.join("pdf_edit.js").is_file(),
+            "PDF editing files are missing. Reinstall Zed Typst."
+        );
         ensure!(
             dir.join("pdf.min.mjs").is_file() && dir.join("pdf.worker.min.mjs").is_file(),
             "PDF.js is missing. Reinstall Zed Typst."
@@ -43,16 +48,17 @@ impl Surface {
                 let path = req.uri().path().to_owned();
                 let pdf = pdf.clone();
                 let dir = dir.clone();
+                let assets = assets.clone();
                 std::thread::spawn(move || {
                     let read = |path: PathBuf| std::fs::read(path).ok().map(Cow::Owned);
                     let (kind, bytes): (&str, Option<Cow<'static, [u8]>>) = match path.as_str() {
                         "/index.html" => (
                             "text/html; charset=utf-8",
-                            Some(Cow::Borrowed(include_bytes!("pdf_edit.html"))),
+                            read(assets.join("pdf_edit.html")),
                         ),
                         "/edit.js" => (
                             "text/javascript; charset=utf-8",
-                            Some(Cow::Borrowed(include_bytes!("pdf_edit.js"))),
+                            read(assets.join("pdf_edit.js")),
                         ),
                         "/pdf.min.mjs" => ("text/javascript", read(dir.join("pdf.min.mjs"))),
                         "/pdf.worker.min.mjs" => {

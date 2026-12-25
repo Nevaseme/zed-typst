@@ -50,7 +50,7 @@ foreach ($entry in @(
     Write-IfDifferent $entry[0] $body
 }
 # Never replace a new upstream Typst module.
-foreach ($newFile in 'typst_preview.rs','typst_zoom.js','typst_tools.rs') {
+foreach ($newFile in 'typst_preview.rs','typst_tools.rs') {
     if (Test-Path -LiteralPath "$Source\crates\zed\src\$newFile") { throw "Upstream already has $newFile" }
 }
 Write-IfDifferent 'crates/zed/Cargo.toml' $manifest
@@ -58,7 +58,6 @@ Write-IfDifferent 'crates/zed/RELEASE_CHANNEL' ("dev" + $lf)
 Write-IfDifferent 'crates/zed/src/main.rs' $main
 Write-IfDifferent $toolbarName $toolbar
 Write-IfDifferent 'crates/zed/src/typst_preview.rs' (Get-Content -LiteralPath "$PSScriptRoot/src/typst_preview.rs" -Raw)
-Write-IfDifferent 'crates/zed/src/typst_zoom.js' (Get-Content -LiteralPath "$PSScriptRoot/src/zoom.js" -Raw)
 Write-IfDifferent 'crates/zed/src/typst_tools.rs' (Get-Content -LiteralPath "$PSScriptRoot/src/typst_tools.rs" -Raw)
 $mathPatch = Join-Path $PSScriptRoot 'src\markdown.patch'
 git -C $Source apply --check $mathPatch
@@ -67,7 +66,7 @@ git -C $Source apply $mathPatch
 if ($LASTEXITCODE) { throw 'Could not apply Markdown preview patch' }
 foreach ($module in @('zed','markdown')) {
     $names = if ($module -eq 'zed') {
-        'pdf_edit.rs','pdf_source.rs','pdf_edit.html','pdf_edit.js'
+        'pdf_edit.rs','pdf_source.rs'
     } else {
         'markdown_math.rs','math_raster.rs','math_delimiters.rs'
     }

@@ -4,7 +4,8 @@ param(
   [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version,
   [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{40}$')][string]$Commit,
   [ValidateRange(1,8)][int]$Jobs=3,
-  [switch]$Resume
+  [switch]$Resume,
+  [switch]$MeasureOnly
 )
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot
@@ -40,8 +41,17 @@ rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-updat
 if($LASTEXITCODE){throw 'Toolchain installation failed'}
 Push-Location $src
 try{
-    cargo build --release -j $Jobs -p zed --bin zed -p cli --bin cli
+    $elapsed=[Diagnostics.Stopwatch]::StartNew()
+    cargo build --release --timings -j $Jobs -p zed --bin zed -p cli --bin cli
     if($LASTEXITCODE){throw 'Zed build failed'}
+    $seconds=[Math]::Round($elapsed.Elapsed.TotalSeconds,1)
+    Write-Host "Cargo build took $seconds seconds"
+    if($env:GITHUB_OUTPUT){"seconds=$seconds" | Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8NoBOM}
+    if($env:GITHUB_STEP_SUMMARY){
+        "Zed $Version ($Commit), Cargo -j $Jobs, $seconds s" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+    }
+    if($MeasureOnly){return}
+    $elapsed.Restart()
     cargo tree --locked -p zed -p cli --prefix none --format '{p}|{l}|{r}' --edges normal,build | Set-Content "$build\dependencies.txt" -Encoding utf8NoBOM
     if($LASTEXITCODE){throw 'Dependency graph unavailable'}
 }finally{Pop-Location}
@@ -64,8 +74,13 @@ foreach($a in 'OpenPreviewToTheSide','TogglePreviewSync','RefreshPreview','Toggl
     if(!$actions.Contains("typst::$a")){throw "Missing preview action $a"}
 }
 & "$root\tests\Preview.ps1"
+Write-Host "Verification took $([Math]::Round($elapsed.Elapsed.TotalSeconds,1)) seconds"
+$elapsed.Restart()
 python "$PSScriptRoot\sources.py" --version $Version
 if($LASTEXITCODE){throw 'Source and license collection failed'}
 foreach($file in 'editor-sources.zip','dependency-sources.zip','BUILD.json'){Copy-Item "$build\source-bundle\$file" $stage}
 Copy-Item "$build\source-bundle\dependency-notices.zip","$build\source-bundle\RUST-PACKAGES.tsv" "$stage\licenses"
+python "$PSScriptRoot\core.py" seal
+if($LASTEXITCODE){throw 'Editor manifest failed'}
+Write-Host "Source and license collection took $([Math]::Round($elapsed.Elapsed.TotalSeconds,1)) seconds"
 Write-Output "Validated editor $Commit"
