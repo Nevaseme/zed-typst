@@ -4,37 +4,54 @@ English · [日本語](README.ja.md)
 
 [Download Zed-Typst-Setup.exe](https://github.com/Nevaseme/zed-typst/releases/latest/download/Zed-Typst-Setup.exe) · Windows x64 · Unsigned
 
-1. Open Setup. Keep the default folder or choose **Browse…** and select an empty folder on a local drive. To use your existing shortcut, close Zed and select [Install in existing Zed](#using-your-existing-zed-installation). Click **Install**.
-2. Open **Zed Typst** from the desktop, or **Zed** if you chose the existing installation. Open a Typst or Markdown file. Choose **Trust and Continue** only for projects you trust.
-3. Press **F8** or **Ctrl+K → V** to preview the document on the right. For a multi-file Typst project, start from the main file.
+Zed Typst adds a live Typst preview and Markdown math to the [Zed editor](https://github.com/zed-industries/zed). It ships as a Windows application with Tinymist. The preview tab and its controls are built into the editor.
 
-## Typst
+## Install
 
-**Window** opens the preview in its own window. **Dock** or closing that window returns it to a tab. **Tools** shows additional commands.
+Open **Zed-Typst-Setup.exe** and choose how to start the editor.
 
-| Mode | Updates | How to use it |
+| Installation | What changes | How to return to Zed |
 | --- | --- | --- |
-| Live | As you type | Click text to jump to the source. Turn off **Follow** to stop tracking cursor movements. |
-| PDF | On save | Click inside the PDF and press Ctrl+F to search. |
-| Edit PDF | On save | Click text or drag across a phrase to correct the source. |
-| Draft | On save | Uses placeholders for images and supported CeTZ and Fletcher figures. Check pagination in PDF mode. |
-| Low RAM | On save | Displays one page at a time. Use ‹ and › to turn pages. Return to Live to resume Tinymist completions and diagnostics. |
+| Separate (default) | Adds a **Zed Typst** shortcut. Your existing Zed stays in place. | Open your original **Zed** shortcut. |
+| **Install in existing Zed** | Replaces the signed Zed executable after making a backup. Your **Zed** shortcut opens Zed Typst. | Close Zed, then choose **More → Restore official Zed** in Manager. |
 
-Live uses Rust and GPUI by default. Choose **Tools → Web preview** for text selection, copying and links. Choose **Tools → Native preview** to switch back. Zed remembers your choice across restarts. PDF, Edit PDF and Draft still use WebView2.
+The second option requires Zed at `%LOCALAPPDATA%\Programs\Zed\Zed.exe`. Close Zed before selecting it. Both options use separate settings and extensions for Zed Typst.
 
-You can also change **Native Live preview** under **Ctrl+, → General → Zed Typst** or in Manager under **More → Preview features**. Uncheck it for WebView2. Return to the editor to apply the change. The same settings let you hide Edit PDF, Draft and Low RAM. An active Low RAM session keeps its exit control.
+Use the default folder (`%LOCALAPPDATA%\ZedTypst`) or choose **Browse…** and select an empty folder on a local drive. Click **Install**. Start the editor from its shortcut. You can delete the downloaded Setup. Keep **Zed Typst Manager** for updates and recovery.
 
-With Follow on, a Live preview hidden behind another tab in the same pane pauses after two minutes. It resumes when you return. This does not pause detached windows or PDF editing. Use **Tools → Refresh** to rebuild previews after external data changes.
+## Preview a document
 
-### Correcting text and equations
+1. Open a `.typ` or Markdown file. Choose **Trust and Continue** only for projects you trust. For a multi-file Typst document, open the main file first.
+2. Press **F8** or **Ctrl+K → V** to open a preview on the right.
+3. Edit without saving. Click the preview to jump back to the source.
 
-1. Save the source and open **Edit PDF**. Click the text or select a phrase on one line. Check the highlighted source and the file and line number.
-2. Edit the text and click **原稿に反映して保存** to save the corresponding `.typ` and regenerate the PDF. To undo, press **Ctrl+Z** in the source and save. **Save PDF** exports a PDF.
-3. For a numbered equation such as `#eq(1, $ a_1 arrow.r b $)` with a right-hand number, click a character in the formula. Edit the Typst expression inside the dollar signs. Leave out both dollar signs.
+### Typst
 
-This works with the main source and supported literal includes. External PDFs are unsupported. If text is ambiguous, include more surrounding words or select a shorter span without generated labels. Edit other equations, duplicate equation numbers, generated content, images and code in the source.
+| Mode | Updates | Use |
+| --- | --- | --- |
+| Live | As you type | **Follow** tracks the source cursor. Turn it off to keep your reading position. Edits and click-to-source still work. |
+| PDF | On save | Click inside the PDF and press **Ctrl+F** to search. |
+| Edit PDF | On save | Correct source text or supported numbered equations from the preview. |
+| Draft | On save | Use placeholders for images and supported CeTZ and Fletcher figures. Check pagination in PDF. |
+| Low RAM | On save | Turn pages with ‹ and ›. Return to Live to resume Tinymist completions and diagnostics. |
 
-### Tables, images and headings
+**Window** moves the preview into a separate window. **Dock** or closing that window returns it to a tab. **Tools → Refresh** reloads external data.
+
+Live uses Rust and GPUI by default. Choose **Tools → Web preview** for text selection, copying and links. **Tools → Native preview** switches back. Zed remembers the choice. PDF, Edit PDF and Draft use WebView2.
+
+<details>
+<summary>Correct text or a numbered equation in Edit PDF</summary>
+
+1. Save the source and open **Edit PDF**. Click text or drag across a phrase on one line. Check the highlighted source, file and line number.
+2. Edit the text and click **原稿に反映して保存** to save the corresponding `.typ` and regenerate the PDF. To undo, press **Ctrl+Z** in the source and save. **Save PDF** exports the PDF.
+3. For a formula such as `#eq(1, $ a_1 arrow.r b $)` with a right-hand number, click a character in the formula. Edit the expression inside the dollar signs. Leave out both dollar signs.
+
+This works with the main source and supported literal includes. External PDFs are unsupported. For ambiguous text, include more surrounding words or select a shorter span without generated labels. Edit other equations, duplicate equation numbers, generated content, images and code in the source.
+
+</details>
+
+<details>
+<summary>Insert a table or image, or jump to a heading</summary>
 
 - **Table** imports CSV, TSV and pasted spreadsheet cells. Edit the table and choose **原稿に挿入** to insert it.
 - **Image** creates a PNG or JPEG copy in the project. Choose a width and format, then **別名で保存して挿入**.
@@ -42,9 +59,11 @@ This works with the main source and supported literal includes. External PDFs ar
 
 If the insertion point changes, the table or image markup goes to the clipboard.
 
-## Markdown
+</details>
 
-The preview follows unsaved changes. Click the preview to jump back. Write inline math as `$E=mc^2$`, use a fenced `math` block or put display math between double dollar signs.
+### Markdown
+
+Use `$E=mc^2$` for inline math. For display math, use a fenced `math` block or double dollar signs.
 
 ```md
 $$
@@ -54,37 +73,33 @@ $$
 
 RaTeX renders the math. Some KaTeX commands differ. Incomplete or oversized expressions and formulas beyond the rendering limit appear as source. Use `\$` for a literal dollar sign.
 
-## Manager and updates
+## Settings and updates
 
-Setup installs the editor, Manager and Tinymist in the chosen folder. The default is `%LOCALAPPDATA%\ZedTypst`. Settings, samples and caches stay in the user profile. Running Setup again keeps the original location. From 2.5, the current and previous editors share one `Zed-Typst-Manager.exe` in this folder. The first launch of the new Manager removes verified older copies. If an old process is still using a file, cleanup retries after exit or on the next launch.
+- **Ctrl+, → General → Zed Typst** in the editor or **More → Preview features** in Manager controls the Live renderer and the visibility of Edit PDF, Draft and Low RAM. Return to the editor to apply changes. You can always exit Low RAM.
+- With Follow on, a Live tab hidden behind another tab pauses after two minutes and resumes when you return. Detached windows and PDF editing stay active.
+- Open **Zed Typst Manager** from Start. **More → 日本語** changes the language. **More → Create desktop shortcut** restores a deleted editor shortcut.
+- Automatic updates check at launch and roughly every six hours while the editor or Manager is running. Checks within six hours of the last one are skipped. Restart the editor to use the update. Compatible releases download only the changes.
 
-**Zed Typst** opens the editor. **Zed Typst Manager** opens settings and updates. Delete the downloaded Setup after installation if you like. Keep Manager installed for updates and recovery. The standalone Manager release asset is for older updaters. Open Manager from Start. **More → Create desktop shortcut** adds an editor shortcut. English is the default. Use **日本語** before installation or **More → 日本語** afterwards to change language.
+<details>
+<summary>Version selection and switching editors</summary>
 
-The title bar shows the Manager version. **Zed** indicates the upstream editor version, followed by the release number. When enabled, automatic updates check at launch and roughly every six hours while Manager or the managed editor is running. Checks within six hours of the last one are skipped. The Manager window can stay closed during editing. Closing both apps stops checks. Reopen the editor to use an update. Compatible releases can reuse verified local files and download only the changes.
+The Manager title shows its own version. **Zed** indicates the upstream editor version, followed by the release number. **More → Choose version** lists verified stable releases. **Previous version** switches between the two local versions. Both pause automatic updates. Tick the box again to resume. The current Manager stays installed.
 
-- **More → Choose version** lists verified stable releases from GitHub. **Previous version** switches between the two local versions. Selecting an older editor retains the newer Manager. Both commands pause automatic updates. Tick the box again to resume.
-- For a separate installation, **Switch to official Zed** redirects the managed shortcut to the installed official Zed and pauses updates. **Switch to Zed Typst** reverses this. Open windows, documents and settings are preserved.
+With a separate installation, **Switch to official Zed** redirects the managed shortcut to your installed Zed and pauses updates. **Switch to Zed Typst** reverses this. Open windows, documents and settings are preserved.
 
-### Using your existing Zed installation
+To use the existing Zed installation later, close Zed and choose **More → Install in existing Zed**. Restore official Zed before selecting a release older than Manager 2.3.0 (2.4.0 for a custom program folder).
 
-Manager supports `%LOCALAPPDATA%\Programs\Zed\Zed.exe`. If Manager is already installed, close Zed and choose **More → Install in existing Zed**.
+</details>
 
-After confirmation, Manager checks the publisher, backs up the signed executable to `%LOCALAPPDATA%\ZedTypstRecovery\Zed.original.exe` and puts unsigned Zed Typst in its place. Your original shortcut opens Zed Typst. Settings and extensions use a separate profile.
+## Recovery and removal
 
-Close Zed and use **More → Restore official Zed** before reinstalling or independently updating official Zed, deleting Manager or choosing a release older than Manager 2.3.0 (2.4.0 for a custom program folder). Manager refuses to overwrite unexpected changes to the executable or backup. Older releases can run as separate installations.
+**If you installed in existing Zed, restore official Zed before updating it independently, reinstalling it or deleting Manager.** Keep `%LOCALAPPDATA%\ZedTypstRecovery` intact. It contains the signed backup `Zed.original.exe` and the recovery record. Manager refuses to overwrite unexpected changes.
 
-## Recovering a deleted Manager
+- **Missing Manager** — Close Zed and run the latest Setup. **Reinstall** downloads and verifies the matching Manager. If Manager is missing after installing in existing Zed, Setup also offers **Restore official Zed** offline with an intact backup and recognized executable.
+- **Remove Zed Typst** — After restoring Zed if necessary, close both apps and back up your files. Remove the dedicated program folder, `%LOCALAPPDATA%\ZedTypst` and Zed Typst shortcuts. The default folder also contains settings, samples and the saved-preview cache. To clear just the cache, remove only its `pdf-cache` subfolder.
 
-Starting with 2.4, installing in existing Zed keeps the original executable and a restore record in `%LOCALAPPDATA%\ZedTypstRecovery`. Keep this folder until you restore official Zed.
+## Development and licensing
 
-Close Zed and run the latest Setup. If only Manager is missing, **Reinstall** downloads the matching Manager from GitHub and verifies it. To return to the original editor, use **Open Manager → More → Restore official Zed**. If Manager is missing, Setup also offers **Restore official Zed** directly, even offline. Recovery requires the intact backup and a recognized Zed executable. Reinstalling does not recover deleted settings or documents.
-
-## Removal
-
-**Restore official Zed first if you used the existing installation.**
-
-Close the editor and Manager. Save any documents or settings you need, then remove the dedicated program folder, `%LOCALAPPDATA%\ZedTypst` and the Zed Typst shortcuts. The latter folder includes the sample document, settings and the saved-preview cache in `pdf-cache`. To clear the cache alone, close the editor and delete only that subfolder.
-
-[Releases](https://github.com/Nevaseme/zed-typst/releases) · [Build and licenses](BUILDING.md) · [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)
+[Build and test on Windows](BUILDING.md) · [Releases and source archives](https://github.com/Nevaseme/zed-typst/releases) · [GPL-3.0-or-later](LICENSE) · [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)
 
 This project is independent of Zed Industries.
