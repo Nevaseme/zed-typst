@@ -10,17 +10,15 @@ internal sealed class MainForm:Form {
         Accent=Color.FromArgb(10,99,87),Line=Color.FromArgb(211,219,222);
     readonly Label title,detail,status;
     readonly Button primary,update,menu;
-    readonly CheckBox follow,here;
+    readonly CheckBox follow;
     readonly ProgressBar bar;
     readonly ContextMenuStrip options;
     readonly ToolStripMenuItem change,previous,repair,integrate,versions,features;
-    readonly LinkLabel language;
     readonly LinkLabel sample,folder,log;
     readonly Timer timer=new Timer{Interval=600};
     bool setting,waiting;
     string last;
     Process job;
-    float scale=1;
 
     Label LabelAt(int x,int y,int w,int h,float size,Color color,bool bold=false){
         var l=new Label{Bounds=new Rectangle(x,y,w,h),ForeColor=color,TextAlign=ContentAlignment.MiddleLeft,
@@ -58,16 +56,12 @@ internal sealed class MainForm:Form {
     internal MainForm(){
         AutoScaleDimensions=new SizeF(96,96);AutoScaleMode=AutoScaleMode.Dpi;
         StartPosition=FormStartPosition.CenterScreen;MaximizeBox=false;FormBorderStyle=FormBorderStyle.FixedSingle;
-        Font=new Font("Yu Gothic UI",10);ClientSize=new Size(480,221);BackColor=Color.White;
+        Font=new Font("Yu Gothic UI",10);ClientSize=new Size(480,229);BackColor=Color.White;
         Text="Zed Typst Manager "+Manager.AppVersion;
         Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         title=LabelAt(19,14,264,31,12,Ink,true);
         detail=LabelAt(20,44,263,25,10,Gray);
-        here=new CheckBox{Text=I18n.T("既存の Zed に導入する","Install in existing Zed"),Bounds=new Rectangle(22,72,435,28),ForeColor=Ink};
-        Controls.Add(here);
-        primary=ButtonAt(I18n.T("インストール","Install"),294,22,165,40,()=>{
-            if(Manager.State().current==null)Start(here.Checked?"install-here":"install");else Launch(null);
-        },true);
+        primary=ButtonAt("",294,22,165,40,()=>Launch(null),true);
         follow=new CheckBox{Text=I18n.T("自動更新（6時間ごと）","Auto-update every 6 hours"),Bounds=new Rectangle(22,82,245,32),ForeColor=Ink};
         follow.CheckedChanged+=(o,e)=>{if(!setting)Safe(()=>Start(follow.Checked?"resume":"pause"));};
         Controls.Add(follow);
@@ -76,9 +70,8 @@ internal sealed class MainForm:Form {
         bar=new ProgressBar{Bounds=new Rectangle(22,163,437,6),Visible=false,MarqueeAnimationSpeed=26};
         Controls.Add(bar);
         Link(I18n.T("使い方","Help"),20,188,()=>Open(Feed.Page+(I18n.English?"#readme":"/blob/main/README.ja.md")));
-        language=Link(I18n.English?"日本語":"English",210,188,SwitchLanguage);
         sample=Link(I18n.T("サンプルを開く","Sample"),97,188,()=>Launch(Manager.Example));
-        folder=Link(I18n.T("保存先","Folder"),217,188,()=>Open(Manager.Root));
+        folder=Link(I18n.T("保存先","Folder"),217,188,()=>Open(Manager.InstallDir));
         log=Link(I18n.T("ログ","Log"),284,188,()=>{string p=Path.Combine(Manager.Root,"manager.log");Open(File.Exists(p)?p:Manager.Root);});
         options=new ContextMenuStrip{ShowImageMargin=false,Font=Font};
         features=new ToolStripMenuItem(I18n.T("試験機能","Preview features"));
@@ -113,8 +106,6 @@ internal sealed class MainForm:Form {
             Launch(files[0]);
         });
         Shown+=(o,e)=>Safe(()=>{
-            scale=CurrentAutoScaleDimensions.Width/96f;
-            MinimumSize=SizeFromClientSize(new Size((int)(480*scale),(int)(167*scale)));
             RefreshState();Manager.Auto();timer.Start();
         });
         var nextCheck=DateTime.UtcNow.AddHours(6).AddSeconds(15);
@@ -130,9 +121,8 @@ internal sealed class MainForm:Form {
         FormClosed+=(o,e)=>{timer.Dispose();options.Dispose();};
 #if TEST
         Shown+=(o,e)=>{
-            string installed=Environment.GetEnvironmentVariable("ZTM_LAYOUT_STATE");
-            if(!String.IsNullOrEmpty(installed))BeginInvoke(new Action(()=>CheckRestore(installed)));
             if(Environment.GetEnvironmentVariable("ZTM_CAPTURE")=="1")BeginInvoke(new Action(()=>{
+                CheckRestore();
                 using(var img=new Bitmap(Width,Height)){
                     DrawToBitmap(img,new Rectangle(0,0,Width,Height));
                     img.Save(Path.Combine(Manager.Root,"ui.png"));
@@ -143,20 +133,17 @@ internal sealed class MainForm:Form {
 #endif
     }
 #if TEST
-    // In an empty test profile, simulate the install worker finishing while minimized.
-    void CheckRestore(string installed){
+    void CheckRestore(){
         timer.Stop();
         try{
             Size before=ClientSize;
             if(Manager.OpenEditor("")||!Manager.OpenEditor("--launch")||
                 Manager.OpenEditor("--manager")||!Manager.OpenEditor("--sample"))
                 throw new Exception("Wrong double-click or Manager launch behavior");
-            if(!I18n.English||primary.Text!="Install")throw new Exception("First launch must use English");
-            if(menu.Visible||primary.Right>before.Width||!Text.Contains("Manager "+Manager.AppVersion))
+            if(!menu.Visible||primary.Right>before.Width||!Text.Contains("Manager "+Manager.AppVersion))
                 throw new Exception("Install layout or Manager version");
             WindowState=FormWindowState.Minimized;
             Size minimized=ClientSize;
-            File.Copy(installed,Path.Combine(Manager.Root,"state.json"));
             RefreshState();
             WindowState=FormWindowState.Normal;
             RefreshState();
@@ -165,7 +152,7 @@ internal sealed class MainForm:Form {
                     before,minimized,ClientSize,primary.Right,menu.Bottom));
             if(!menu.Visible||!primary.Visible||!update.Visible||ClientSize.Width!=before.Width)
                 throw new Exception("Installed layout after restore");
-            if(!detail.Text.Contains(I18n.T("Zed 本体 ","Zed ")+Manager.State().current.Version())||
+            if(!detail.Text.Contains(I18n.T("Zed 本体 ","Zed ")+Manager.State().Active().Version())||
                primary.Text!=I18n.T("Zed Typst を起動","Open Zed Typst")||!title.Text.Contains(I18n.T("管理","Manage")))
                 throw new Exception("Missing editor identity");
             string managerOnly=Manager.UpdateMessage("1.0.0","1.0.0","99.1.0");
@@ -215,41 +202,31 @@ internal sealed class MainForm:Form {
         bool done=job!=null&&job.HasExited;
         bool busy=(job!=null&&!done)||Manager.Busy();
         var s=Manager.State();
-        bool ready=s.current!=null;
-        var key=String.Join("|",ready?s.Active().directory:"",busy,s.tabs,s.auto,Manager.Integrated,Manager.Pending);
+        if(s.current==null){Close();return;}
+        var key=String.Join("|",s.Active().directory,busy,s.tabs,s.auto,Manager.Integrated,Manager.Pending);
         bool changed=last!=key;
         if(changed||done){
             last=key;
-            title.Text=ready?I18n.T("エディタの管理","Manage editor"):I18n.T("Zed Typst のインストール","Install Zed Typst");
-            detail.Text=!ready?@"%LOCALAPPDATA%\ZedTypst":s.tabs?I18n.T("Zed 本体 ","Zed ")+s.Active().Version()+"  ·  r"+s.Active().Revision():I18n.T("起動先　公式 Zed","Launches official Zed");
-            primary.Text=!ready?(busy?I18n.T("処理中…","Working…"):I18n.T("インストール","Install")):s.tabs?I18n.T("Zed Typst を起動","Open Zed Typst"):I18n.T("公式 Zed を起動","Open official Zed");
+            title.Text=I18n.T("エディタの管理","Manage editor");
+            detail.Text=s.tabs?I18n.T("Zed 本体 ","Zed ")+s.Active().Version()+"  ·  r"+s.Active().Revision():I18n.T("起動先　公式 Zed","Launches official Zed");
+            primary.Text=s.tabs?I18n.T("Zed Typst を起動","Open Zed Typst"):I18n.T("公式 Zed を起動","Open official Zed");
             primary.Enabled=!busy;
-            here.Visible=!ready&&File.Exists(Manager.InstallPath);
-            here.Enabled=!busy;
-            int extra=here.Visible?34:0;
-            language.Visible=!ready;language.Enabled=!busy;
             integrate.Visible=File.Exists(Manager.InstallPath)&&!Manager.Integrated;
             integrate.Enabled=versions.Enabled=!busy;
             features.Enabled=s.tabs&&!busy;
             menu.Enabled=!busy;
             setting=true;follow.Checked=s.auto;setting=false;
             follow.Enabled=update.Enabled=repair.Enabled=s.tabs&&!busy;
-            update.Visible=follow.Visible=menu.Visible=folder.Visible=ready;
-            sample.Visible=ready&&s.tabs;
+            sample.Visible=s.tabs;
             change.Text=Manager.Integrated?I18n.T("公式 Zed に戻す","Restore official Zed"):s.tabs?I18n.T("公式 Zed に切り替え","Switch to official Zed"):I18n.T("Zed Typst に切り替え","Switch to Zed Typst");
             change.Enabled=!busy&&(!s.tabs||Manager.Official!=null);
             versions.Enabled=!busy&&!Manager.Pending;
             previous.Enabled=!busy&&s.previous!=null;
-            log.Left=(int)((ready?284:97)*scale);
-            ClientSize=new Size((int)(480*scale),(int)((ready?229:167+extra)*scale));
-            status.Top=(int)((ready?119:70+extra)*scale);
-            bar.Top=(int)((ready?163:116+extra)*scale);
-            foreach(Control c in Controls)if(c is LinkLabel)c.Top=(int)((ready?188:132+extra)*scale);
         }
         if(changed||waiting||busy||done){
             var n=Manager.Status();
             // Don't repeat a previous session's update message on every launch.
-            string idle=Manager.Pending?Manager.RestartMessage:!ready?I18n.T("ダウンロード   約 144 MB","Download   About 144 MB"):s.tabs?Manager.Integrated?I18n.T("既存の Zed に導入済み","Installed in the existing Zed folder"):
+            string idle=Manager.Pending?Manager.RestartMessage:s.tabs?Manager.Integrated?I18n.T("既存の Zed に導入済み","Installed in the existing Zed folder"):
                 I18n.T("原稿のプレビュー　F8  /  Ctrl+K → V","Preview   F8  /  Ctrl+K → V"):I18n.T("Zed Typst の自動更新を停止中","Zed Typst updates paused");
             if(!busy&&Manager.Pending)status.Text=Manager.RestartMessage;
             else if(busy)status.Text=n!=null&&n.percent<100?n.text:I18n.T("確認中…","Checking…");

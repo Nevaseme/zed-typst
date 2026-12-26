@@ -18,7 +18,7 @@ python builder/core.py check-package
 ./tests/Install.ps1
 ```
 
-エディタの成果物は `out/core`、配布ファイルは `out/release` に出力します。別のチェックアウトでパッケージ化する場合は `out/core` をコピーします。Manager 単体は `./builder/Build-Manager.ps1` でビルドできます。
+エディタの成果物は `out/core`、配布ファイルは `out/release` に出力します。別のチェックアウトでパッケージ化する場合は `out/core` をコピーします。Setup と Manager は `./builder/Build-Manager.ps1` でビルドできます。
 
 ## GitHub Actions
 
@@ -27,7 +27,7 @@ python builder/core.py check-package
 | 変更内容 | 処理 |
 | --- | --- |
 | Zed の版・コミット、Rust コード、パッチ、本体のビルド手順 | 本体をビルド |
-| Manager、TypstTools、`preview/` の HTML・JavaScript、パッケージ作成手順 | 公開済みの本体と対応ソースを再利用して再梱包 |
+| Setup、Manager、TypstTools、`preview/` の HTML・JavaScript、パッケージ作成手順 | 公開済みの本体と対応ソースを再利用して再梱包 |
 | ビルド入力に変更なし | 公開せず終了 |
 
 判定対象は [builder/core.py](builder/core.py) の `EDITOR_INPUTS` と `PACKAGE_INPUTS` です。初回や互換性を確認できない場合は本体をビルドします。手動実行の `force` で再ビルドを指定できます。

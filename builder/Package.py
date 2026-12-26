@@ -58,7 +58,10 @@ with tarfile.open(tools/"pdfjs.tgz") as archive:
         p.write_bytes(archive.extractfile(member).read())
         add("licenses/pdfjs-LICENSE.txt" if name=="LICENSE" else "app/pdfjs/"+name,p)
 manager="Zed-Typst-Manager.exe"
+setup="Zed-Typst-Setup.exe"
+shutil.copyfile(root/"out"/setup,dest/setup)
 shutil.copyfile(root/"out"/manager,dest/manager)
+require(sha(dest/manager)!=sha(dest/setup),"Setup and Manager must be distinct")
 add(manager,dest/manager)
 for f in ("example.typ","typst-index.inc"):add(f,root/"manager"/f)
 add("runtime/tinymist.exe",tools/"tinymist.exe")

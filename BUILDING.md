@@ -18,7 +18,7 @@ python builder/core.py check-package
 ./tests/Install.ps1
 ```
 
-Distribution files go into `out/release`. Run `./builder/Build-Manager.ps1` for Manager alone. The installer tests use a dedicated test executable, local release files and a disposable profile. The test destination for Zed.exe is inside that profile.
+Distribution files go into `out/release`. Run `./builder/Build-Manager.ps1` to compile separate Setup and Manager executables. The installer tests use dedicated test executables, local release files and disposable folders. Both the test destination for Zed.exe and the backup stay outside the temporary profile to exercise loss and recovery.
 
 ## GitHub Actions
 

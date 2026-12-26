@@ -2,9 +2,9 @@
 
 [English](README.md) · 日本語
 
-[Zed-Typst-Manager.exe をダウンロード](https://github.com/Nevaseme/zed-typst/releases/latest/download/Zed-Typst-Manager.exe) ・ Windows x64 ・ コード署名なし
+[Zed-Typst-Setup.exe をダウンロード](https://github.com/Nevaseme/zed-typst/releases/latest/download/Zed-Typst-Setup.exe) ・ Windows x64 ・ コード署名なし
 
-1. `Zed-Typst-Manager.exe` を開いて左下の **日本語** を押します。今までの Zed アイコンを使う場合は、先に Zed を終了し、「既存の Zed に導入する」を選びます。「インストール」を押します。
+1. `Zed-Typst-Setup.exe` を開いて左下の **日本語** を押します。保存先を変更するには「参照」でローカルドライブの空のフォルダーを選びます。今までの Zed アイコンを使う場合は、先に Zed を終了し、「既存の Zed に導入する」を選びます。「インストール」を押します。
 2. **Zed Typst**（既存の Zed に導入した場合は **Zed**）を開き、Typst（`.typ`）または Markdown（`.md`、`.markdown` など）を開きます。信頼できる原稿に限り「Trust and Continue」を選んでください。
 3. 原稿で **F8** または **Ctrl+K → V** を押すと、右側にプレビューが開きます。複数ファイルの Typst 原稿では親ファイルから開いてください。
 
@@ -66,21 +66,23 @@ PDF・Edit PDF・Draft・Low RAM は保存済みのファイルを使います�
 
 ## 起動と更新
 
+指定した場所にはエディタ、Manager、Tinymist を配置します。既定の保存先は `%LOCALAPPDATA%\ZedTypst` です。設定やサンプルはユーザープロファイル内に保存します。Setup を再度開いても既存の保存先は変わりません。
+
 - **Zed Typst** はエディタを直接開きます。デスクトップとスタートメニューから起動できます。
-- **Zed Typst Manager** は管理画面を開きます。スタートメニューか、ダウンロードした `Zed-Typst-Manager.exe` から起動できます。
-- インストール後は、ダウンロードフォルダーの `Zed-Typst-Manager.exe` を削除できます。
+- **Zed Typst Manager** は管理画面を開きます。スタートメニューから起動できます。普段は閉じたままで構いません。
+- インストール後は、ダウンロードフォルダーの `Zed-Typst-Setup.exe` を削除できます。Manager は更新と復元に使うため残してください。リリースにある `Zed-Typst-Manager.exe` は旧版の更新用です。
 - デスクトップのアイコンを削除した場合は、Manager の「その他」→「エディタのショートカットを作成」で戻せます。
 - タイトルバーの **Manager** は管理アプリのバージョンです。**Zed 本体** はベースのバージョン、**r** 以降は配布版の識別番号です。既定の言語は英語です。導入後は **More → 日本語**、**その他 → English** で変更できます。
-- 自動更新がオンなら、起動時と、Manager や Zed Typst を開いている間は約 6 時間ごとに更新を確認します。前回確認から 6 時間未満の場合は省略します。更新後にエディタを開き直すと反映されます。
+- 自動更新がオンなら、起動時と、Manager や Zed Typst を開いている間は約 6 時間ごとに更新を確認します。前回確認から 6 時間未満の場合は省略します。両方を閉じている間は確認しません。更新後にエディタを開き直すと反映されます。
 - 本体などを再利用できる場合は差分だけを取得します。再利用できない場合は通常の ZIP を取得します。
 
 ### 既存の Zed に導入する
 
 対象は `%LOCALAPPDATA%\Programs\Zed\Zed.exe` にある署名付きの公式版です。Manager でインストール済みの場合は、Zed を終了し、**その他 → 既存の Zed に導入** を選びます。
 
-- 確認後、Manager は元の実行ファイルを `%LOCALAPPDATA%\ZedTypst\Zed.original.exe` に退避し、同じ場所に署名のない Zed Typst を置きます。これまでの Zed アイコンから開けます。Zed Typst の設定・拡張は公式版と別です。
+- 確認後、Manager は元の実行ファイルを `%LOCALAPPDATA%\ZedTypstRecovery\Zed.original.exe` に退避し、同じ場所に署名のない Zed Typst を置きます。これまでの Zed アイコンから開けます。Zed Typst の設定・拡張は公式版と別です。
 - Zed を終了し、**その他 → 公式 Zed に戻す** で元の実行ファイルを復元します。公式版の更新や再インストール、Manager の削除は復元後に行ってください。別のプログラムが本体を変更した場合は上書きを中止します。
-- 既存の Zed に導入中は、Manager 2.3.0 以降に対応した版を使用してください。それ以前の版を選ぶには、公式 Zed に戻してから別インストールで開きます。
+- 既存の Zed に導入中は、Manager 2.3.0 以降（保存先を変更した場合は 2.4.0 以降）に対応した版を使用してください。それ以前の版を選ぶには、公式 Zed に戻してから別インストールで開きます。
 
 ### 「その他」からの切り替え
 
@@ -88,13 +90,19 @@ PDF・Edit PDF・Draft・Low RAM は保存済みのファイルを使います�
 - **バージョンを選択** で GitHub にある検証可能な正式版、**前の版に戻す** で手元に残したもう一方の版を選びます。自動更新はオフになります。再開するにはチェックを入れ直します。過去の版を選んでも、管理画面には新しい Manager を使用します。
 - どちらも編集中のウィンドウは閉じません。原稿や設定の内容は巻き戻しません。
 
+## Manager を削除した場合
+
+2.4 以降で既存の Zed に導入すると、元の実行ファイルと復元記録を `%LOCALAPPDATA%\ZedTypstRecovery` に保存します。**公式版に戻すまでこのフォルダーは削除しないでください。**
+
+Zed を終了して Setup を開き、「再インストール」を選びます。「Manager を開く」→「その他」→「公式 Zed に戻す」で復元できます。Manager が欠けているときは Setup から直接「公式 Zed に戻す」も選べます。バックアップが破損している場合や、別のプログラムが本体を変更した場合は復元を中止します。削除した設定や原稿は再インストールしても戻りません。
+
 ## 削除
 
-既存の Zed に導入した場合は、**先に公式 Zed に戻してください**。復元前に管理フォルダーを削除するとバックアップも消えます。
+既存の Zed に導入した場合は、**先に公式 Zed に戻してください**。
 
 保存済み原稿のプレビューは `%LOCALAPPDATA%\ZedTypst\pdf-cache` に残ります。別のプレビューを生成するときに古いものから整理します。エディタを終了してこのフォルダーを削除すると、キャッシュをすべて消せます。
 
-Zed Typst と Manager を終了し、必要な原稿や設定を退避してから `%LOCALAPPDATA%\ZedTypst` と、デスクトップおよびスタートメニューのショートカットを削除します。このフォルダーにはサンプル原稿と専用の設定が含まれます。
+Zed Typst と Manager を終了し、必要な原稿や設定を退避してから、指定したアプリ専用フォルダーと `%LOCALAPPDATA%\ZedTypst` と、デスクトップおよびスタートメニューのショートカットを削除します。このフォルダーにはサンプル原稿と専用の設定が含まれます。
 
 [リリース](https://github.com/Nevaseme/zed-typst/releases) ・ [ビルドとライセンス](BUILDING.ja.md) ・ [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)
 

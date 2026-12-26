@@ -2,9 +2,9 @@
 
 English · [日本語](README.ja.md)
 
-[Download Zed-Typst-Manager.exe](https://github.com/Nevaseme/zed-typst/releases/latest/download/Zed-Typst-Manager.exe) · Windows x64 · Unsigned
+[Download Zed-Typst-Setup.exe](https://github.com/Nevaseme/zed-typst/releases/latest/download/Zed-Typst-Setup.exe) · Windows x64 · Unsigned
 
-1. Open Manager and choose **Install**. To use your existing Zed shortcut, close Zed and select **Install in existing Zed** first. Read [how to restore Zed](#using-your-existing-zed-installation) before confirming.
+1. Open Setup. Keep the default folder or choose **Browse…** and select an empty folder on a local drive. To use your existing shortcut, close Zed and select [Install in existing Zed](#using-your-existing-zed-installation). Click **Install**.
 2. Open **Zed Typst** from the desktop, or **Zed** if you chose the existing installation. Open a Typst or Markdown file. Choose **Trust and Continue** only for projects you trust.
 3. Press **F8** or **Ctrl+K → V** to preview the document on the right. For a multi-file Typst project, start from the main file.
 
@@ -54,9 +54,11 @@ RaTeX renders the math. Some KaTeX commands differ. Incomplete or oversized expr
 
 ## Manager and updates
 
-**Zed Typst** opens the editor. **Zed Typst Manager** opens settings and updates. After installation you can delete the downloaded installer. Open Manager from Start. **More → Create desktop shortcut** adds an editor shortcut. English is the default. Use **日本語** before installation or **More → 日本語** afterwards to change language.
+Setup installs the editor, Manager and Tinymist in the chosen folder. The default is `%LOCALAPPDATA%\ZedTypst`. Settings, samples and caches stay in the user profile. Running Setup again keeps the original location.
 
-The title bar shows the Manager version. **Zed** indicates the upstream editor version, followed by the release number. When enabled, automatic updates check at launch and roughly every six hours while Manager or the managed editor is running. Checks within six hours of the last one are skipped. Reopen the editor to use an update. Compatible releases can reuse verified local files and download only the changes.
+**Zed Typst** opens the editor. **Zed Typst Manager** opens settings and updates. Delete the downloaded Setup after installation if you like. Keep Manager installed for updates and recovery. The standalone Manager release asset is for older updaters. Open Manager from Start. **More → Create desktop shortcut** adds an editor shortcut. English is the default. Use **日本語** before installation or **More → 日本語** afterwards to change language.
+
+The title bar shows the Manager version. **Zed** indicates the upstream editor version, followed by the release number. When enabled, automatic updates check at launch and roughly every six hours while Manager or the managed editor is running. Checks within six hours of the last one are skipped. The Manager window can stay closed during editing. Closing both apps stops checks. Reopen the editor to use an update. Compatible releases can reuse verified local files and download only the changes.
 
 - **More → Choose version** lists verified stable releases from GitHub. **Previous version** switches between the two local versions. Selecting an older editor retains the newer Manager. Both commands pause automatic updates. Tick the box again to resume.
 - For a separate installation, **Switch to official Zed** redirects the managed shortcut to the installed official Zed and pauses updates. **Switch to Zed Typst** reverses this. Open windows, documents and settings are preserved.
@@ -65,15 +67,21 @@ The title bar shows the Manager version. **Zed** indicates the upstream editor v
 
 Manager supports `%LOCALAPPDATA%\Programs\Zed\Zed.exe`. If Manager is already installed, close Zed and choose **More → Install in existing Zed**.
 
-After confirmation, Manager checks the publisher, backs up the signed executable to `%LOCALAPPDATA%\ZedTypst\Zed.original.exe` and puts unsigned Zed Typst in its place. Your original shortcut opens Zed Typst. Settings and extensions use a separate profile.
+After confirmation, Manager checks the publisher, backs up the signed executable to `%LOCALAPPDATA%\ZedTypstRecovery\Zed.original.exe` and puts unsigned Zed Typst in its place. Your original shortcut opens Zed Typst. Settings and extensions use a separate profile.
 
-Close Zed and use **More → Restore official Zed** before reinstalling or independently updating official Zed, deleting Manager or choosing a release older than Manager 2.3.0. Manager refuses to overwrite unexpected changes to the executable or backup. Older releases can run as separate installations.
+Close Zed and use **More → Restore official Zed** before reinstalling or independently updating official Zed, deleting Manager or choosing a release older than Manager 2.3.0 (2.4.0 for a custom program folder). Manager refuses to overwrite unexpected changes to the executable or backup. Older releases can run as separate installations.
+
+## Recovering a deleted Manager
+
+Starting with 2.4, installing in existing Zed keeps the original executable and a restore record in `%LOCALAPPDATA%\ZedTypstRecovery`. Keep this folder until you restore official Zed.
+
+Close Zed and run Setup again. Choose **Reinstall** to recover Manager, then **Open Manager → More → Restore official Zed**. If Manager is missing, Setup also offers **Restore official Zed** directly. Recovery requires the intact backup and a recognized Zed executable. Reinstalling does not recover deleted settings or documents.
 
 ## Removal
 
-**Restore official Zed first if you used the existing installation.** Deleting the Manager folder also deletes the backup.
+**Restore official Zed first if you used the existing installation.**
 
-Close the editor and Manager. Save any documents or settings you need, then remove `%LOCALAPPDATA%\ZedTypst` and the Zed Typst shortcuts. The folder includes the sample document, settings and the saved-preview cache in `pdf-cache`. To clear the cache alone, close the editor and delete only that subfolder.
+Close the editor and Manager. Save any documents or settings you need, then remove the dedicated program folder, `%LOCALAPPDATA%\ZedTypst` and the Zed Typst shortcuts. The latter folder includes the sample document, settings and the saved-preview cache in `pdf-cache`. To clear the cache alone, close the editor and delete only that subfolder.
 
 [Releases](https://github.com/Nevaseme/zed-typst/releases) · [Build and licenses](BUILDING.md) · [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)
 

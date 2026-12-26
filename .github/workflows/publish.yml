@@ -159,21 +159,21 @@ jobs:
             [[ "${BASH_REMATCH[2]}" -lt "$GITHUB_RUN_ID" ]]
             [[ "$(printf '%s\n%s\n' "$prev" "$version" | sort -V | tail -1)" == "$version" ]]
           fi
-          assets=(Zed-Typst-Manager.exe Zed-Typst-Windows-x64.zip editor-sources.zip dependency-sources.zip BUILD.json SHA256SUMS.txt)
+          assets=(Zed-Typst-Setup.exe Zed-Typst-Manager.exe Zed-Typst-Windows-x64.zip editor-sources.zip dependency-sources.zip BUILD.json SHA256SUMS.txt)
           delta=(Zed-Typst-Update-x64-*.zip)
           [[ "${#delta[@]}" == 1 && "${delta[0]}" =~ ^Zed-Typst-Update-x64-[a-f0-9]{64}\.zip$ ]]
           assets+=("${delta[0]}")
           sha256sum --check --strict SHA256SUMS.txt
           cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
-          **[Download Zed-Typst-Manager.exe](https://github.com/Nevaseme/zed-typst/releases/latest/download/Zed-Typst-Manager.exe)**
+          **[Download Zed-Typst-Setup.exe](https://github.com/Nevaseme/zed-typst/releases/latest/download/Zed-Typst-Setup.exe)**
 
-          Choose Install, open Zed Typst, then press F8 in a document. For an existing Zed installation, see the [setup and restore instructions](https://github.com/Nevaseme/zed-typst#readme).
+          Choose the installation folder and click Install. You can delete Setup when the installation finishes. Press F8 in the editor to preview a document. For an existing Zed installation, see the [setup and restore instructions](https://github.com/Nevaseme/zed-typst#readme).
 
           Windows x64 · Unsigned · GPL-3.0-or-later and bundled third-party licenses. Corresponding sources are in the two source archives and this tag.
 
-          **[Zed-Typst-Manager.exe をダウンロード](https://github.com/Nevaseme/zed-typst/releases/latest/download/Zed-Typst-Manager.exe)**
+          **[Zed-Typst-Setup.exe をダウンロード](https://github.com/Nevaseme/zed-typst/releases/latest/download/Zed-Typst-Setup.exe)**
 
-          「日本語」を選んでインストールすると、「Zed Typst」または既存の「Zed」からエディタを起動できます。原稿で F8 を押すとプレビューが開きます。
+          「日本語」を選び、インストール先を指定します。導入後は Setup を削除できます。原稿で F8 を押すとプレビューが開きます。
 
           [使い方](https://github.com/Nevaseme/zed-typst/blob/main/README.ja.md) · Windows x64 · コード署名なし
 

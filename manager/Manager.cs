@@ -10,9 +10,13 @@ using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
+#if SETUP
+[assembly: AssemblyTitle("Zed Typst Setup")]
+#else
 [assembly: AssemblyTitle("Zed Typst Manager")]
+#endif
 [assembly: AssemblyProduct("Zed Typst")]
-[assembly: AssemblyVersion("2.3.0.0")]
+[assembly: AssemblyVersion("2.4.0.0")]
 // csc.exe does not emit this attribute automatically. Let Windows negotiate TLS.
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
@@ -26,12 +30,13 @@ internal sealed class Slot {
         if(!Feed.Tag.IsMatch(tag??"") || !Regex.IsMatch(directory??"",@"\A[0-9a-f]{16}\z") ||
            !Regex.IsMatch(manager??"",@"\A[0-9a-f]{64}\z")||!Regex.IsMatch(index??"",@"\A[0-9a-f]{64}\z"))
             throw new InvalidDataException(I18n.T("管理ファイルを確認してください。","Check the installation records."));
-        return Path.Combine(Manager.Root,"versions",directory);
+        return Path.Combine(Manager.InstallDir,"versions",directory);
     }
     public string Version(){return Feed.Tag.Match(tag).Groups[1].Value;}
     public long Revision(){return long.Parse(Feed.Tag.Match(tag).Groups[2].Value);}
 }
 internal sealed class Selection {
+    public string installDir {get;set;}
     public int schema {get;set;}
     public Slot current {get;set;}
     public Slot previous {get;set;}
@@ -53,6 +58,9 @@ internal static partial class Manager {
 #else
     internal static readonly string Root=Path.Combine(local,"ZedTypst");
 #endif
+    // Profiles, flags and the recovery record remain local to the Windows user.
+    // InstallDir is pinned at initial install, never inferred from a download.
+    internal static string InstallDir {get;private set;}
     internal static readonly string Data=Path.Combine(Root,"data");
     internal static readonly string Example=Path.Combine(Root,"sample","main.typ");
     static readonly string[] Commands="install update repair auto rollback official tabs pause resume integrate finish install-here".Split(' ');
@@ -84,11 +92,44 @@ internal static partial class Manager {
             try{if(File.Exists(temp))File.Delete(temp);}catch(IOException){}
         }
     }
+    static string ProgramPath(string value){
+        if(String.IsNullOrEmpty(value))return Root; // pre-2.4 installation
+        if(!Regex.IsMatch(value,@"\A[A-Za-z]:[\\/]")||value.IndexOf(':',2)>=0)
+            throw new IOException(I18n.T("ローカルドライブのフォルダーを指定してください。","Choose a folder on a local drive."));
+        var path=Path.GetFullPath(value).TrimEnd('\\','/');
+        if(path.Length<4 || path.Split('\\').Skip(1).Any(x=>x.EndsWith(" ")||x.EndsWith(".")))
+            throw new IOException(I18n.T("インストール先のパスを確認してください。","Check the installation path."));
+        return path;
+    }
+    static string NewDestination(string value){
+        if(String.IsNullOrWhiteSpace(value))throw new IOException(I18n.T("保存先を選択してください。","Choose an installation folder."));
+        var path=ProgramPath(value.Trim());
+        if(String.Equals(path,Root,StringComparison.OrdinalIgnoreCase))return Root;
+        if(new DriveInfo(Path.GetPathRoot(path)).DriveType!=DriveType.Fixed)
+            throw new IOException(I18n.T("内蔵ドライブを選択してください。","Choose a fixed local drive."));
+        foreach(var reserved in new[]{Root,Recovery,Path.GetDirectoryName(InstallPath)}){
+            if(path.Equals(reserved,StringComparison.OrdinalIgnoreCase)||path.StartsWith(reserved+"\\",StringComparison.OrdinalIgnoreCase))
+                throw new IOException(I18n.T("既定の保存先か、別の空のフォルダーを選んでください。","Choose the default location or a different empty folder."));
+        }
+        for(var d=new DirectoryInfo(path);d!=null;d=d.Parent){
+            if(d.Exists&&(d.Attributes&FileAttributes.ReparsePoint)!=0)
+                throw new IOException(I18n.T("リンク先のフォルダーには導入できません。","Choose a location without directory links."));
+        }
+        if(File.Exists(path)||(Directory.Exists(path)&&Directory.EnumerateFileSystemEntries(path).Any()))
+            throw new IOException(I18n.T("空のフォルダーを選んでください。","Choose an empty installation folder."));
+        Directory.CreateDirectory(path);
+        using(new FileStream(Path.Combine(path,Guid.NewGuid().ToString("N")+".tmp"),FileMode.CreateNew,FileAccess.Write,FileShare.None,4096,FileOptions.DeleteOnClose)){}
+        return path;
+    }
     internal static Selection State() {
         var file=Path.Combine(Root,"state.json");
-        if(!File.Exists(file))return new Selection{schema=1,tabs=true,auto=true};
+        if(!File.Exists(file)){
+            InstallDir=Integrated?ProgramPath(ReadIntegration().installDir):Root;
+            return new Selection{schema=1,tabs=true,auto=true,installDir=InstallDir};
+        }
         var s=Feed.Read<Selection>(file);
         if(s==null||s.schema!=1)throw new InvalidDataException(I18n.T("管理ファイルが読み取れません。","Cannot read the installation records."));
+        InstallDir=ProgramPath(s.installDir);
         if(s.current!=null)s.current.PathName();
         if(s.previous!=null)s.previous.PathName();
         if(s.usePrevious && (s.current==null||s.previous==null))throw new InvalidDataException("Invalid selection");
@@ -120,6 +161,32 @@ internal static partial class Manager {
     static bool Allowed(string cmd){
         return Commands.Contains(cmd)||(cmd.StartsWith("select-",StringComparison.Ordinal)&&Feed.Tag.IsMatch(cmd.Substring(7)));
     }
+#if SETUP
+    internal static Process StartInstall(string path,bool here,bool repair){
+        if(Busy())throw new IOException(I18n.T("別の更新処理が進行中です。","Another update is running."));
+        string args=repair?"--setup-repair":(here?"--install-here ":"--install ")+Quote(path);
+        return Process.Start(new ProcessStartInfo(Application.ExecutablePath,args){UseShellExecute=false,WorkingDirectory=Root,CreateNoWindow=true});
+    }
+    internal static bool MissingManager(){
+        var current=State().current;
+        if(current==null)return Integrated;
+        if(!File.Exists(Path.Combine(InstallDir,Feed.Program)))return true;
+        string file=Path.Combine(current.PathName(),Feed.Program);
+        return !File.Exists(file)||Feed.Hash(file)!=current.manager;
+    }
+    internal static int RestoreFromSetup(){
+        if(!Integrated)throw new InvalidOperationException("No integration record");
+        return Run("official");
+    }
+    internal static void OpenManager(){
+        var current=State().current;
+        if(current==null)throw new IOException("Missing installation");
+        string file=Path.Combine(current.PathName(),Feed.Program);
+        if(Feed.Hash(file)!=current.manager)throw new IOException(Changed);
+        CopyMissing(file,Path.Combine(InstallDir,Feed.Program));
+        Process.Start(new ProcessStartInfo(file,"--manager"){UseShellExecute=false,WorkingDirectory=Root});
+    }
+#endif
     internal static Process StartWorker(string cmd){
         if(!Allowed(cmd))throw new ArgumentException(cmd);
         if(Busy())return null;
@@ -189,7 +256,7 @@ internal static partial class Manager {
     static void Prepare(string dir,Package p){
         string config=Directory.CreateDirectory(Path.Combine(Data,"config")).FullName;
         var exe=Path.Combine(dir,@"runtime\tinymist.exe");
-        var server=Path.Combine(Root,@"runtime\0.15.14\tinymist.exe");
+        var server=Path.Combine(InstallDir,@"runtime\0.15.14\tinymist.exe");
         if(File.Exists(server)&&Feed.Hash(server)!=p.files["runtime/tinymist.exe"]){
             var temp=server+"."+Guid.NewGuid().ToString("N")+".new";
             File.Copy(exe,temp);File.Replace(temp,server,null);
@@ -212,7 +279,8 @@ internal static partial class Manager {
         var keys=Path.Combine(config,"keymap.json");
         if(!File.Exists(keys))File.WriteAllText(keys,DefaultKeys,Utf8);
         CopyMissing(Path.Combine(dir,"example.typ"),Example);
-        CopyMissing(Application.ExecutablePath,Path.Combine(Root,Feed.Program));
+        // The installed launcher comes exclusively from the verified package.
+        CopyMissing(Path.Combine(dir,Feed.Program),Path.Combine(InstallDir,Feed.Program));
     }
     static void CheckEditor(string dir){
         var start=new ProcessStartInfo(Path.Combine(dir,Feed.Editor),"--foreground --dump-all-actions"){
@@ -233,7 +301,7 @@ internal static partial class Manager {
         var dir=slot.PathName();
         if(Feed.Hash(Path.Combine(dir,"package.json"))!=slot.index)throw new InvalidDataException(I18n.T("管理ファイルが破損しています。","Damaged installation records."));
         var p=Feed.Verify(dir,slot.tag);
-        if(Integrated&&AssemblyNameForSlot(dir)<new Version(2,3,0,0))throw new IOException(SeparateOnly);
+        if(Integrated&&AssemblyNameForSlot(dir)<IntegrationMinimum)throw new IOException(SeparateOnly);
         CheckEditor(dir);Prepare(dir,p);
     }
     static void WriteLog(string message){
@@ -298,8 +366,8 @@ internal static partial class Manager {
                 throw new InvalidDataException(I18n.T("古いリリースへの自動切り替えを停止しました。","Automatic downgrade blocked."));
         }
         string slotId=Guid.NewGuid().ToString("N").Substring(0,16);
-        var dir=Path.Combine(Root,"versions",slotId);
-        var archive=Path.Combine(Root,"download-"+slotId+".tmp");
+        var dir=Path.Combine(InstallDir,"versions",slotId);
+        var archive=Path.Combine(InstallDir,"download-"+slotId+".tmp");
         var update=archive+".update";
         try{
             Asset delta=null;
@@ -316,7 +384,7 @@ internal static partial class Manager {
             Progress(I18n.T("エディタを確認中…","Checking editor…"),97);
             CheckEditor(dir);
             string nextManager=AssemblyName.GetAssemblyName(Path.Combine(dir,Feed.Program)).Version.ToString(3);
-            if(Integrated&&AssemblyNameForSlot(dir)<new Version(2,3,0,0))
+            if(Integrated&&AssemblyNameForSlot(dir)<IntegrationMinimum)
                 throw new IOException(SeparateOnly);
             Prepare(dir,p);
             Slot before=s.Active();
@@ -338,6 +406,7 @@ internal static partial class Manager {
                 try{if(cmd=="install-here")InstallInPlace(s);}
                 finally{EnsureShortcuts();}
             }
+            if(cmd=="repair")CreateShortcut(false,true,true);
             File.WriteAllText(Path.Combine(Root,"checked"),"");
             Progress(Pending?RestartMessage:select?SelectedMessage:cmd=="install-here"?I18n.T("既存の Zed に導入しました。","Installed in the existing Zed folder."):before==null?I18n.T("エディタをインストールしました。","Editor installed."):
                 cmd=="repair"?I18n.T("再インストールが完了しました。","Reinstalled."):
@@ -358,13 +427,33 @@ internal static partial class Manager {
         Commit(s);
         Progress(Pending?RestartMessage:pause?SelectedMessage:I18n.T("最新版に戻しました。","Latest version selected."),100);
     }
-    static int Run(string cmd){
+    static int Run(string cmd,string destination=null){
         FileStream guard;
         try{guard=File.Open(Path.Combine(Root,"update.lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);}
         catch(IOException){return 20;}
         using(guard){
             var s=State();
-            if(Pending&&cmd!="official"&&cmd!="pause"&&cmd!="resume"){
+            if(Integrated&&(!File.Exists(Record)||!File.Exists(Marker)))ProtectOriginal();
+            if(cmd=="protect")return 0;
+            if(cmd=="setup-repair"){
+                if(s.current==null&&!Integrated)throw new IOException("No installation to repair");
+                if(s.current!=null&&!File.Exists(Path.Combine(InstallDir,Feed.Program))){
+                    var manager=Path.Combine(s.current.PathName(),Feed.Program);
+                    if(File.Exists(manager)&&Feed.Hash(manager)==s.current.manager){
+                        CopyMissing(manager,Path.Combine(InstallDir,Feed.Program));
+                        CreateShortcut(false,true,true);
+                        Progress(I18n.T("Manager を復元しました。","Manager restored."),100);return 0;
+                    }
+                }
+                Directory.CreateDirectory(InstallDir);
+                cmd="repair";
+            }
+            if(cmd=="install"||cmd=="install-here"){
+                if(s.current!=null||Integrated)throw new InvalidOperationException(I18n.T("すでに導入済みです。","Already installed."));
+                InstallDir=NewDestination(destination??Root);
+                s.installDir=InstallDir;
+            }
+            if(Pending&&cmd!="repair"&&cmd!="official"&&cmd!="pause"&&cmd!="resume"){
                 try{
                     if(!Finish(s,cmd=="finish")){Progress(RestartMessage,100);return 0;}
                 }catch(Exception err){
@@ -428,14 +517,14 @@ internal static partial class Manager {
         dynamic sh=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
         dynamic link=sh.CreateShortcut(linkPath);
         string resource=manage?"manager.ico":"editor.ico";
-        string icon=Path.Combine(Root,resource);
+        string icon=Path.Combine(InstallDir,resource);
         if(!File.Exists(icon)){
             using(var source=typeof(Manager).Assembly.GetManifestResourceStream(resource))
             using(var file=new FileStream(icon,FileMode.CreateNew,FileAccess.Write))source.CopyTo(file);
         }
         link.IconLocation=icon+",0";link.Description=manage?I18n.T("更新と設定","Updates and settings"):I18n.T("エディタを直接起動","Open the editor");
-        link.TargetPath=Path.Combine(Root,Feed.Program);link.Arguments=manage?"--manager":"--launch";
-        link.WorkingDirectory=Root;link.Save();
+        link.TargetPath=Path.Combine(InstallDir,Feed.Program);link.Arguments=manage?"--manager":"--launch";
+        link.WorkingDirectory=InstallDir;link.Save();
     }
     internal static void Shortcut(){CreateShortcut(true,false,false);}
     static void EnsureShortcuts(){
@@ -462,9 +551,25 @@ internal static partial class Manager {
             try{Feed.Validate(Feed.Latest());return 0;}
             catch(Exception e){Console.Error.WriteLine(e.GetBaseException().Message);return 1;}
         }
+#if SETUP
+        bool worker=flag=="--install"||flag=="--install-here"||flag=="--setup-repair";
+#else
         bool worker=flag.StartsWith("--")&&Allowed(flag.Substring(2));
+#endif
         try{
             Directory.CreateDirectory(Root);
+#if SETUP
+#if TEST
+            if(flag=="--test-restore")return RestoreFromSetup();
+#endif
+            if(worker){
+                if(args.Length>2)throw new ArgumentException("Invalid arguments");
+                return Run(flag.Substring(2),args.Length==2?args[1]:Root);
+            }
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.Run(new SetupForm());
+#else
             var s=State();
 #if !TEST
             // A tiny stable launcher follows the same verified release pointer
@@ -484,6 +589,7 @@ internal static partial class Manager {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             if(s.current!=null){
+                if(Integrated&&!File.Exists(Record)&&!Busy())Run("protect");
                 if(Pending&&!Busy())Run("finish-now");
                 EnsureShortcuts();
                 UpgradePreviewKeys();
@@ -492,13 +598,18 @@ internal static partial class Manager {
                     return 0;
                 }
             }
+            if(s.current==null){
+                MessageBox.Show(I18n.T("初回の導入には Zed-Typst-Setup.exe を使用してください。","Run Zed-Typst-Setup.exe to install Zed Typst."),"Zed Typst Manager");
+                return 0;
+            }
             do{I18n.Restart=false;Application.Run(new MainForm());}while(I18n.Restart);
+#endif
             return 0;
         }catch(Exception e){
             string message=e.GetBaseException().Message;
             if(worker){
                 try{Progress(message,error:true);WriteLog(flag+" "+message);}catch(Exception){}
-            }else MessageBox.Show(message,"Zed Typst Manager",MessageBoxButtons.OK,MessageBoxIcon.Warning);
+            }else MessageBox.Show(message,Application.ProductName,MessageBoxButtons.OK,MessageBoxIcon.Warning);
             return 1;
         }
     }

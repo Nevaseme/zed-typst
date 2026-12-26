@@ -84,8 +84,32 @@ pub fn init(cx: &mut App) {
     tools_init(cx);
 }
 
-// The integrated install replaces just Zed.exe. Keep all other assets and
-// editor data in the managed slot, never in the original Zed profile.
+// Only program files move. Profiles and the restore record stay per user.
+fn program_dir(root: &std::path::Path) -> PathBuf {
+    let custom = std::fs::read(root.join("state.json"))
+        .or_else(|_| {
+            std::fs::read(
+                root.with_file_name("ZedTypstRecovery")
+                    .join("integration.json"),
+            )
+        })
+        .ok()
+        .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
+        .and_then(|state| state.get("installDir")?.as_str().map(PathBuf::from));
+    custom
+        .filter(|dir| {
+            matches!(dir.components().next(), Some(std::path::Component::Prefix(p))
+            if matches!(p.kind(), std::path::Prefix::Disk(_)))
+                && dir.is_absolute()
+                && dir.file_name().is_some()
+                && !dir
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+        })
+        .unwrap_or_else(|| root.to_owned())
+}
+
+// The integrated install replaces just Zed.exe.
 fn integrated_slot() -> Option<PathBuf> {
     static SLOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     SLOT.get_or_init(|| {
@@ -99,20 +123,24 @@ fn integrated_slot() -> Option<PathBuf> {
             return None;
         }
         let root = local.join("ZedTypst");
-        let bytes = std::fs::read(root.join("integration.json")).ok()?;
+        // Keep the official profile isolated even if Manager was removed.
+        let bytes = std::fs::read(root.join("integration.json"))
+            .or_else(|_| std::fs::read(local.join("ZedTypstRecovery").join("integration.json")))
+            .ok()?;
         let config: Value = serde_json::from_slice(&bytes).ok()?;
         let slot = config.get("slot")?.as_str()?;
         if slot.len() != 16 || !slot.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        Some(root.join("versions").join(slot))
+        Some(program_dir(&root).join("versions").join(slot))
     })
     .clone()
 }
 
 pub fn managed_profile() -> Option<String> {
-    let slot = integrated_slot()?;
-    Some(slot.parent()?.parent()?.join("data").to_str()?.to_owned())
+    integrated_slot()?;
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    Some(local.join("ZedTypst").join("data").to_str()?.to_owned())
 }
 
 fn application_dir() -> std::io::Result<PathBuf> {
@@ -143,11 +171,13 @@ fn schedule_updates(cx: &mut App) {
     else {
         return;
     };
-    if slot.parent() != Some(root.join("versions").as_path())
-        || !slot
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    if !slot.parent().is_some_and(|p| {
+        p.as_os_str()
+            .eq_ignore_ascii_case(program_dir(&root).join("versions").as_os_str())
+    }) || !slot
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
     {
         return;
     }

@@ -7,6 +7,7 @@ using System.Windows.Forms;
 
 internal sealed class Integration {
     public string slot {get;set;}
+    public string installDir {get;set;}
     public string original {get;set;}
     public string installed {get;set;}
     public string prior {get;set;}
@@ -18,20 +19,46 @@ internal static partial class Manager {
     internal static string InstallPath {
         get {
 #if TEST
-            return Path.Combine(Root,@"Programs\Zed\Zed.exe");
+            return Path.Combine(Root+".official",@"Programs\Zed\Zed.exe");
 #else
             return Path.Combine(local,@"Programs\Zed\Zed.exe");
 #endif
         }
     }
-    static string Backup {get{return Path.Combine(Root,"Zed.original.exe");}}
+    // Keep the original and a minimal restore record outside both the
+    // application directory and the user profile, even for default installs.
+    static string Recovery {get{return Root+"Recovery";}}
+    static string Backup {get{return Path.Combine(Recovery,"Zed.original.exe");}}
+    static string LegacyBackup {get{return Path.Combine(Root,"Zed.original.exe");}}
+    static string Record {get{return Path.Combine(Recovery,"integration.json");}}
     static string Marker {get{return Path.Combine(Root,"integration.json");}}
     static string Queue {get{return Path.Combine(Root,"pending");}}
-    internal static bool Integrated {get{return File.Exists(Marker);}}
+    internal static bool Integrated {get{return File.Exists(Record)||File.Exists(Marker);}}
     internal static bool Pending {get{return File.Exists(Queue);}}
     internal static string RestartMessage {get{return I18n.T("Zed を終了すると更新を適用します。","Quit Zed to finish updating.");}}
     static string Changed {get{return I18n.T("Zed のファイルが変更されています。上書きを中止しました。","Zed files have changed. No files were replaced.");}}
-    static Integration ReadIntegration(){return Feed.Read<Integration>(Marker);}
+    static Integration ReadIntegration(){return Feed.Read<Integration>(File.Exists(Record)?Record:Marker);}
+    static void RecordIntegration(Integration meta){
+        meta.installDir=InstallDir;
+        Save(Record,meta);
+        Save("integration.json",meta);
+    }
+    // Runs only under the per-user installation lock. Support the original
+    // 2.3 layout as well as a lost working copy of the integration record.
+    static void ProtectOriginal(){
+        CheckPaths();
+        var meta=ReadIntegration();
+        if(!File.Exists(Record)){
+            Directory.CreateDirectory(Recovery);
+            if(!File.Exists(Backup)&&File.Exists(LegacyBackup)){
+                if(Feed.Hash(LegacyBackup)!=meta.original)throw new IOException(Changed);
+                CopyMissing(LegacyBackup,Backup);
+            }
+            if(Feed.Hash(Backup)!=meta.original)throw new IOException(Changed);
+            RecordIntegration(meta);
+            if(File.Exists(LegacyBackup)&&Feed.Hash(LegacyBackup)==meta.original)File.Delete(LegacyBackup);
+        }else if(!File.Exists(Marker))Save("integration.json",meta);
+    }
     static bool ConfirmIntegration(){
 #if TEST
         return true;
@@ -44,7 +71,7 @@ internal static partial class Manager {
     }
     static void CheckPaths(){
         foreach(string path in new[]{Root,Path.GetDirectoryName(InstallPath),
-            Path.GetDirectoryName(Path.GetDirectoryName(InstallPath)),InstallPath,Backup,Marker}){
+            Path.GetDirectoryName(Path.GetDirectoryName(InstallPath)),InstallPath,Recovery,Backup,Record,LegacyBackup,Marker}){
             if((Directory.Exists(path)||File.Exists(path))&&(File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)
                 throw new IOException(Changed);
         }
@@ -64,10 +91,11 @@ internal static partial class Manager {
         }
 #endif
     }
+    static Version IntegrationMinimum {get{return InstallDir==Root?new Version(2,3,0,0):new Version(2,4,0,0);}}
     static string SeparateOnly {get{return I18n.T("この版は別インストール専用です。公式 Zed に戻してから選択してください。","This version requires a separate install. Restore official Zed before selecting it.");}}
     static string EditorFile(Slot slot){
         var dir=slot.PathName();
-        if(AssemblyNameForSlot(dir)<new Version(2,3,0,0))
+        if(AssemblyNameForSlot(dir)<IntegrationMinimum)
             throw new IOException(SeparateOnly);
         if(Feed.Hash(Path.Combine(dir,"package.json"))!=slot.index)throw new IOException(Changed);
         string file=Path.Combine(dir,Feed.Editor);
@@ -100,15 +128,19 @@ internal static partial class Manager {
         string original=Feed.Hash(InstallPath);
         CheckOfficial();
         if(InUse())throw new IOException(I18n.T("Zed を終了してから再試行してください。","Close Zed and try again."));
-        if(!File.Exists(Backup))File.Copy(InstallPath,Backup);
+        Directory.CreateDirectory(Recovery);
+        CopyMissing(InstallPath,Backup);
         if(Feed.Hash(Backup)!=original)throw new IOException(Changed);
         var meta=new Integration{slot=s.Active().directory,original=original,installed=Feed.Hash(file)};
-        Save("integration.json",meta);
+        RecordIntegration(meta);
         try{
             Swap(file,original,meta.installed);
             s.tabs=true;Save("state.json",s);
         }catch{
-            if(File.Exists(InstallPath)&&Feed.Hash(InstallPath)==original)File.Delete(Marker);
+            if(File.Exists(InstallPath)&&Feed.Hash(InstallPath)==original){
+                File.Delete(Marker);File.Delete(Record);
+                if(Feed.Hash(Backup)==original)File.Delete(Backup);
+            }
             throw;
         }
     }
@@ -124,6 +156,7 @@ internal static partial class Manager {
         if(Feed.Hash(InstallPath)!=meta.original)throw new IOException(Changed);
         File.Delete(Queue);
         File.Delete(Marker);
+        File.Delete(Record);
         File.Delete(Backup);
     }
     // The running editor owns its old slot until it exits. Keep the new
@@ -153,10 +186,10 @@ internal static partial class Manager {
             ValidateSlot(s.Active());
             string file=EditorFile(s.Active());
             var next=new Integration{slot=s.Active().directory,original=meta.original,installed=Feed.Hash(file),prior=now};
-            Save("integration.json",next);
+            RecordIntegration(next);
             try{if(next.installed!=now)Swap(file,now,next.installed);}
             catch{
-                if(Feed.Hash(InstallPath)==now)Save("integration.json",meta);
+                if(Feed.Hash(InstallPath)==now)RecordIntegration(meta);
                 throw;
             }
         }

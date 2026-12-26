@@ -10,6 +10,7 @@ $env:ZTM_TEST_JSON="$test\release.json"
 $env:ZTM_TEST_ZIP="$files\Zed-Typst-Windows-x64.zip"
 $env:ZTM_TEST_UPDATE=$null
 $exe="$base\.build\manager\Manager.test.exe"
+$setup="$base\.build\manager\Setup.test.exe"
 & "$base\builder\Build-Manager.ps1" -Test
 $tag=(Get-Content "$files\BUILD.json" -Raw|ConvertFrom-Json).tag
 $baseTag=$tag -replace '-r\d+$',''
@@ -29,9 +30,12 @@ function Set-Feed([string]$Tag,[switch]$Unprotected,[switch]$BadHash){
         ConvertTo-Json -Depth 5|Set-Content $env:ZTM_TEST_JSON -Encoding utf8NoBOM
 }
 function Read-State { Get-Content "$env:ZTM_TEST_ROOT\state.json" -Raw |ConvertFrom-Json }
-function Invoke-Client([string]$Mode,[int]$Expected=0){
+function Invoke-Client([string]$Mode,[int]$Expected=0,[string]$Destination=""){
     $sw=[Diagnostics.Stopwatch]::StartNew()
-    $process=Start-Process -FilePath $exe -ArgumentList "--$Mode" -WindowStyle Hidden -Wait -PassThru
+    $program=if($Mode -in 'install','install-here','setup-repair'){$setup}else{$exe}
+    $arguments="--$Mode"
+    if($Destination){$arguments+=' "'+$Destination+'"'}
+    $process=Start-Process -FilePath $program -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
     if($process.ExitCode -ne $Expected){
         Get-Content "$env:ZTM_TEST_ROOT\manager.log" -Tail 10 -ErrorAction SilentlyContinue
         throw "$Mode expected $Expected got $($process.ExitCode)"
@@ -39,6 +43,12 @@ function Invoke-Client([string]$Mode,[int]$Expected=0){
     "PASS $Mode (exit $Expected, $([math]::Round($sw.Elapsed.TotalSeconds,2)) s)"
 }
 Write-Output "Root=$env:ZTM_TEST_ROOT"
+if((Get-FileHash "$files\Zed-Typst-Setup.exe").Hash -eq (Get-FileHash "$files\Zed-Typst-Manager.exe").Hash){throw 'Setup must be distinct'}
+$occupied=New-Item -ItemType Directory -Path "$test\existing-folder"
+'keep'|Set-Content -LiteralPath "$occupied\original.txt"
+Invoke-Client install 1 $occupied.FullName
+Invoke-Client install 1 '..\relative'
+if((Get-Content -LiteralPath "$occupied\original.txt") -ne 'keep'){throw 'Modified occupied folder'}
 Set-Feed $tag -Unprotected
 Invoke-Client install 1
 Set-Feed $tag -BadHash
@@ -47,6 +57,11 @@ if(Test-Path "$env:ZTM_TEST_ROOT\state.json"){throw 'Selected rejected release'}
 Set-Feed $tag
 Invoke-Client install
 $before=Read-State
+if((Get-FileHash "$env:ZTM_TEST_ROOT\Zed-Typst-Manager.exe").Hash -ne (Get-FileHash "$files\Zed-Typst-Manager.exe").Hash -or
+    (Test-Path "$env:ZTM_TEST_ROOT\Zed-Typst-Setup.exe")){throw 'Bootstrap copied itself instead of the verified Manager'}
+# Omit installDir to simulate upgrading an existing installation from before 2.4.
+$before.PSObject.Properties.Remove("installDir")
+$before |ConvertTo-Json -Depth 8|Set-Content -LiteralPath "$env:ZTM_TEST_ROOT\state.json" -Encoding utf8NoBOM
 if(!$before.tabs -or !$before.auto -or $before.current.tag -ne $tag){throw 'Wrong installed version'}
 $shell=New-Object -ComObject WScript.Shell
 foreach($path in 'Desktop\Zed Typst.lnk','Programs\Zed Typst.lnk','Programs\Zed Typst Manager.lnk'){
@@ -150,7 +165,7 @@ if((Read-State).current.directory -ne $first){throw 'Overrode automatic pause'}
 if((Get-FileHash -LiteralPath $profile).Hash -ne $settings){throw 'User settings overwritten'}
 if(Test-Path -LiteralPath "$env:ZTM_TEST_ROOT\Desktop\Zed Typst.lnk"){throw 'Restored deleted shortcut'}
 # TEST builds resolve the destination and the backup under the disposable profile.
-$official=(New-Item -ItemType Directory "$env:ZTM_TEST_ROOT\Programs\Zed").FullName+'\Zed.exe'
+$official=(New-Item -ItemType Directory "$env:ZTM_TEST_ROOT.official\Programs\Zed").FullName+'\Zed.exe'
 Copy-Item -LiteralPath $exe -Destination $official
 $originalHash=(Get-FileHash -LiteralPath $official).Hash
 if(Test-Path -LiteralPath $official){
@@ -169,7 +184,7 @@ Invoke-Client update
 if((Read-State).current.tag -ne $newTag -or (Read-State).usePrevious){throw 'Latest version not restored'}
 Invoke-Client integrate
 $marker="$env:ZTM_TEST_ROOT\integration.json"
-$backup="$env:ZTM_TEST_ROOT\Zed.original.exe"
+$backup="$($env:ZTM_TEST_ROOT)Recovery\Zed.original.exe"
 $editor="$env:ZTM_TEST_ROOT\versions\$((Read-State).current.directory)\app\Zed.exe"
 if((Get-FileHash $official).Hash -ne (Get-FileHash $editor).Hash -or (Get-FileHash $backup).Hash -ne $originalHash){throw 'In-place install mismatch'}
 if((Get-Content $marker -Raw|ConvertFrom-Json).slot -ne (Read-State).current.directory){throw 'Wrong integration slot'}
@@ -209,6 +224,7 @@ foreach($mode in 'default','manager'){
     $ui=Start-Process @params
     if(!$ui.WaitForExit(20000)){$ui.Kill();throw "Manager test timed out: $mode"}
     if($ui.ExitCode -ne 0 -or !(Test-Path -LiteralPath "$env:ZTM_TEST_ROOT\ui.png")){throw "Manager did not open: $mode"}
+    if(Test-Path "$env:ZTM_TEST_ROOT\layout-error.txt"){throw (Get-Content "$env:ZTM_TEST_ROOT\layout-error.txt" -Raw)}
     Rename-Item -LiteralPath "$env:ZTM_TEST_ROOT\ui.png" -NewName "$mode.png"
     $desktop="$env:ZTM_TEST_ROOT\Desktop\Zed Typst.lnk"
     if($mode -eq 'default'){
@@ -226,31 +242,71 @@ Write-Output 'PASS both Manager entries and one-time migration'
 # Check the opt-in fresh install, with only a Manager link and an existing editor.
 $installed="$env:ZTM_TEST_ROOT\state.json"
 $env:ZTM_TEST_ROOT="$test\first-install"
-$fixture=(New-Item -ItemType Directory "$env:ZTM_TEST_ROOT\Programs\Zed").FullName+'\Zed.exe'
+$fixture=(New-Item -ItemType Directory "$env:ZTM_TEST_ROOT.official\Programs\Zed").FullName+'\Zed.exe'
 Copy-Item -LiteralPath $exe -Destination $fixture
-Invoke-Client install-here
+$destination="$test\日本語のテスト Zed"
+Invoke-Client install-here 0 $destination
+$selected=Read-State
+$record="$($env:ZTM_TEST_ROOT)Recovery\integration.json"
+if(!(Test-Path $record) -or (Test-Path "$env:ZTM_TEST_ROOT\Zed.original.exe")){throw 'Missing independent recovery record'}
+if($selected.installDir -ne $destination -or !(Test-Path "$destination\versions\$($selected.current.directory)\app\Zed.exe") -or
+    !(Test-Path "$destination\runtime\0.15.14\tinymist.exe") -or (Test-Path "$env:ZTM_TEST_ROOT\versions") -or
+    !(Test-Path "$env:ZTM_TEST_ROOT\data\config\settings.json")){throw 'Custom install path not honored'}
+$managed=$shell.CreateShortcut("$env:ZTM_TEST_ROOT\Programs\Zed Typst Manager.lnk")
+if($managed.TargetPath -ne "$destination\Zed-Typst-Manager.exe"){throw 'Wrong custom Manager shortcut'}
+Invoke-Client install 1
+if((Read-State).installDir -ne $destination){throw 'Reopening Setup relocated the installation'}
 if(!(Test-Path "$env:ZTM_TEST_ROOT\integration.json") -or (Test-Path "$env:ZTM_TEST_ROOT\Desktop\Zed Typst.lnk") -or
     !(Test-Path "$env:ZTM_TEST_ROOT\Programs\Zed Typst Manager.lnk")){throw 'Unexpected first-install shortcuts'}
-Invoke-Client official
+# Removing the launcher alone can be fixed without a download.
+Rename-Item -LiteralPath "$destination\Zed-Typst-Manager.exe" -NewName 'Launcher.only'
+Invoke-Client setup-repair
+if(!(Test-Path "$destination\Zed-Typst-Manager.exe") -or (Read-State).current.directory -ne $selected.current.directory){throw 'Offline launcher recovery failed'}
+# Restoring must work even with both copies of Manager unavailable.
+$inSlot="$destination\versions\$($selected.current.directory)\Zed-Typst-Manager.exe"
+Rename-Item -LiteralPath $inSlot -NewName 'Manager.hidden'
+Rename-Item -LiteralPath "$destination\Zed-Typst-Manager.exe" -NewName 'Launcher.hidden'
+$process=Start-Process -FilePath $setup -ArgumentList '--test-restore' -WindowStyle Hidden -Wait -PassThru
+if($process.ExitCode){throw 'Setup failed to restore without Manager'}
 if((Get-FileHash $fixture).Hash -ne $originalHash){throw 'First-install restoration mismatch'}
+Invoke-Client setup-repair
+if(!(Test-Path "$destination\Zed-Typst-Manager.exe") -or !(Test-Path "$destination\versions\$((Read-State).current.directory)\Zed-Typst-Manager.exe")){throw 'Manager repair failed'}
 $env:ZTM_TEST_ZIP="$files\Zed-Typst-Windows-x64.zip"
 $env:ZTM_TEST_UPDATE=$null
 Set-Feed $tag
 Invoke-Client "select-$tag"
 $picked=Read-State
-if(!$picked.usePrevious -or $picked.previous.tag -ne $tag -or $picked.current.tag -ne $newTag -or $picked.auto){throw 'Newly downloaded old release replaced the controller'}
+if($picked.installDir -ne $destination -or !$picked.usePrevious -or $picked.previous.tag -ne $tag -or $picked.current.tag -ne $newTag -or $picked.auto){throw 'Newly downloaded old release replaced the controller'}
 Invoke-Client rollback
 if((Read-State).usePrevious){throw 'Could not return to latest controller'}
 Write-Output 'PASS first-install restore and download of a previously uninstalled version'
+# Simulate loss by renaming only disposable test directories. The original
+# program and the recovery files must be outside both renamed directories.
+Invoke-Client integrate
+$parent=[IO.Path]::GetFullPath($test).TrimEnd('\')+'\'
+foreach($entry in @($destination,$env:ZTM_TEST_ROOT)){
+    $full=(Resolve-Path -LiteralPath $entry).Path
+    if(!$full.StartsWith($parent,[StringComparison]::OrdinalIgnoreCase) -or [IO.Path]::GetDirectoryName($full) -ne $test){throw 'Unsafe test path'}
+    Rename-Item -LiteralPath $full -NewName ((Split-Path $entry -Leaf)+'.offline')
+}
+if(!(Test-Path $record) -or !(Test-Path $fixture)){throw 'Recovery depended on a removed installation'}
+$env:ZTM_TEST_ZIP=$next
+Set-Feed $newTag
+Invoke-Client setup-repair
+if((Read-State).installDir -ne $destination -or !(Test-Path "$destination\Zed-Typst-Manager.exe") -or
+    !(Test-Path "$env:ZTM_TEST_ROOT\integration.json")){throw 'Recovery lost program folder or integration'}
+Invoke-Client official
+if((Get-FileHash $fixture).Hash -ne $originalHash -or (Test-Path $record)){throw 'Post-reinstall restore mismatch'}
+Write-Output 'PASS reinstall after complete loss of program and profile, exact official restore'
 
 # Exercise a real window, with a separate empty profile and no network access.
 $env:ZTM_LAYOUT_STATE=$installed
 $env:ZTM_TEST_ROOT=(New-Item -ItemType Directory -Path "$test\layout").FullName
 $env:ZTM_CAPTURE=$null
-$window=Start-Process -FilePath $exe -WindowStyle Hidden -PassThru
+$window=Start-Process -FilePath $setup -WindowStyle Hidden -PassThru
 if(!$window.WaitForExit(30000)){ $window.Kill(); throw 'Manager layout test timed out' }
 Get-Content "$env:ZTM_TEST_ROOT\layout*.txt"
 if($window.ExitCode -ne 0 -or !(Test-Path -LiteralPath "$env:ZTM_TEST_ROOT\layout.ok")){
-    throw 'Manager clipped controls after restore'
+    throw 'Setup clipped controls after restore'
 }
 Write-Output 'PASS install while minimized and restore'
