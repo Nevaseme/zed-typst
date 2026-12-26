@@ -20,7 +20,7 @@ foreach($kind in 'Manager','Setup'){
     $extra=if($kind -eq 'Setup'){@('/define:SETUP',"$root\manager\SetupForm.cs")}else{
         @("/win32manifest:$root\manager\Manager.manifest","$root\manager\ManagerUi.cs","$root\manager\MainForm.cs","$root\manager\Versions.cs")
     }
-    & $compiler @opts "/out:$exe" "$root\manager\Feed.cs" "$root\manager\Manager.cs" "$root\manager\Integration.cs" "$root\manager\I18n.cs" @extra
+    & $compiler @opts "/out:$exe" "$root\manager\Feed.cs" "$root\manager\Manager.cs" "$root\manager\Integration.cs" "$root\manager\Profiles.cs" "$root\manager\I18n.cs" @extra
     if($LASTEXITCODE){throw "$kind build failed"}
     if(!$Test -and [Text.Encoding]::Unicode.GetString([IO.File]::ReadAllBytes($exe)).Contains('ZTM_TEST_')){throw 'Test environment support leaked into release'}
     Get-Item -LiteralPath $exe|Select-Object Name,Length

@@ -222,8 +222,37 @@ Invoke-Client "select-$newTag"
 if((Read-State).auto -or !(Read-State).usePrevious){throw 'Explicit version was not selected'}
 Invoke-Client update
 if((Read-State).current.tag -ne $newTag -or (Read-State).usePrevious){throw 'Latest version not restored'}
+$stock="$env:ZTM_TEST_ROOT.official\config"
+$plugins="$env:ZTM_TEST_ROOT.official\extensions\installed"
+New-Item -ItemType Directory "$stock\themes","$stock\snippets","$plugins\sample","$plugins\typst"|Out-Null
+$initialSettings="// user settings with comments`r`n{ `"font_family`": `"日本語`", }"
+[IO.File]::WriteAllText("$stock\settings.json",$initialSettings)
+[IO.File]::WriteAllText("$stock\keymap.json",'[{"bindings":{"ctrl-j":"editor::MoveDown"}}]')
+[IO.File]::WriteAllText("$stock\themes\色.json",'{"name":"blue"}')
+[IO.File]::WriteAllText("$stock\snippets\rust.json",'{}')
+[IO.File]::WriteAllText("$stock\private.log",'not configuration')
+[IO.File]::WriteAllText("$plugins\sample\extension.toml",'id="sample"')
+[IO.File]::WriteAllText("$plugins\typst\extension.toml",'custom original')
+[IO.File]::WriteAllText("$stock\..\extensions\index.json",'{"extensions":{"sample":{"dev":false},"orphan":{"dev":true}},"themes":{"Blue":{"extension":"sample"}}}')
 Invoke-Client integrate
 $marker="$env:ZTM_TEST_ROOT\integration.json"
+$id=(Get-Content $marker -Raw|ConvertFrom-Json).profile
+if($id -cnotmatch '^[a-f0-9]{32}$'){throw 'No isolated settings profile on replacement'}
+$working="$env:ZTM_TEST_ROOT\profiles\$id"
+foreach($file in 'settings.json','keymap.json','themes\色.json','snippets\rust.json'){
+    if((Get-FileHash "$stock\$file").Hash -ne (Get-FileHash "$working\config\$file").Hash){throw "Not imported: $file"}
+}
+if((Test-Path "$working\config\private.log") -or !(Test-Path "$working\extensions\installed\sample\extension.toml") -or
+    !(Test-Path "$working\extensions\installed\typst\extension.wasm")){throw 'Incorrect extension or settings selection'}
+$index=Get-Content "$working\extensions\index.json" -Raw|ConvertFrom-Json
+if(!$index.languages.Typst -or !$index.extensions.sample -or !$index.themes.Blue -or $index.extensions.orphan -or
+    (Get-Item "$working\extensions\index.json").LastWriteTimeUtc -le (Get-Item "$working\extensions\installed").LastWriteTimeUtc){throw 'Extension index mismatch'}
+[IO.File]::WriteAllText("$working\config\settings.json",'{"theme":"edited"}')
+if([IO.File]::ReadAllText("$stock\settings.json") -cne $initialSettings){throw 'Edited official settings before restore'}
+$env:ZTM_TEST_RESTORE="cancel"
+Invoke-Client official
+if(!(Read-State).tabs -or !(Test-Path $marker)){throw 'Cancel switched the editor'}
+$env:ZTM_TEST_RESTORE=$null
 $backup="$($env:ZTM_TEST_ROOT)Recovery\Zed.original.exe"
 $editor="$env:ZTM_TEST_ROOT\versions\$((Read-State).current.directory)\app\Zed.exe"
 if((Get-FileHash $official).Hash -ne (Get-FileHash $editor).Hash -or (Get-FileHash $backup).Hash -ne $originalHash){throw 'In-place install mismatch'}
@@ -234,6 +263,7 @@ try {
     if(!(Test-Path "$env:ZTM_TEST_ROOT\pending")){throw 'Did not defer while editor was locked'}
 }finally{$held.Dispose()}
 Invoke-Client finish
+if((Get-Content $marker -Raw|ConvertFrom-Json).profile -ne $id){throw 'Update lost the active profile'}
 if((Test-Path "$env:ZTM_TEST_ROOT\pending") -or (Get-Content $marker -Raw|ConvertFrom-Json).slot -ne (Read-State).previous.directory){throw 'Failed to finish pending update'}
 Copy-Item -LiteralPath $official -Destination "$official.save"
 Copy-Item -LiteralPath "$files\Zed-Typst-Manager.exe" -Destination $official -Force
@@ -243,6 +273,35 @@ if((Get-FileHash $official).Hash -ne $unknown){throw 'Unexpected overwrite of in
 Copy-Item -LiteralPath "$official.save" -Destination $official -Force
 Invoke-Client official
 if((Get-FileHash $official).Hash -ne $originalHash -or (Test-Path $marker) -or (Read-State).tabs){throw 'Original program not restored'}
+if([IO.File]::ReadAllText("$stock\settings.json") -cne $initialSettings){throw 'Original settings not restored'}
+Invoke-Client integrate
+$id=(Get-Content $marker -Raw|ConvertFrom-Json).profile
+$working="$env:ZTM_TEST_ROOT\profiles\$id"
+$replacement='{"theme":"my new theme"}'
+[IO.File]::WriteAllText("$working\config\settings.json",$replacement)
+[IO.File]::WriteAllText("$working\config\tasks.json",'[]')
+[IO.File]::WriteAllText("$stock\settings.json",'{"theme":"external"}')
+Rename-Item -LiteralPath "$working\extensions\installed\sample" -NewName 'renamed'
+$env:ZTM_TEST_RESTORE="keep"
+Invoke-Client official 1
+if(!(Test-Path $marker) -or (Test-Path "$stock\tasks.json") -or (Test-Path "$plugins\renamed") -or
+    [IO.File]::ReadAllText("$stock\settings.json") -cne '{"theme":"external"}'){throw 'Conflicting import was not atomic'}
+[IO.File]::WriteAllText("$stock\settings.json",$initialSettings)
+$editedKeys='[{"bindings":{"ctrl-y":"editor::Redo"}}]'
+[IO.File]::WriteAllText("$working\config\keymap.json",$editedKeys)
+# A locked second target must roll back the first, including any changes to settings.json.
+$locked=[IO.File]::Open("$stock\keymap.json",'Open','Read','Read')
+try{Invoke-Client official 1}finally{$locked.Dispose()}
+if(!(Test-Path $marker) -or [IO.File]::ReadAllText("$stock\settings.json") -cne $initialSettings){
+    throw 'Failed transfer did not roll back settings'
+}
+Invoke-Client official
+$env:ZTM_TEST_RESTORE=$null
+if([IO.File]::ReadAllText("$stock\settings.json") -cne $replacement -or
+    !(Test-Path "$stock\tasks.json") -or !(Test-Path "$plugins\renamed\extension.toml") -or
+    (Test-Path "$plugins\sample") -or [IO.File]::ReadAllText("$plugins\typst\extension.toml") -cne 'custom original' -or
+    [IO.File]::ReadAllText("$stock\keymap.json") -cne $editedKeys){throw 'Keep did not transfer just the user changes'}
+Write-Output 'PASS settings and extension import, cancel, update, conflict handling, original and keep'
 Invoke-Client tabs
 if((Get-FileHash $profile).Hash -ne $settings){throw 'Changed settings during mode switch'}
 Write-Output 'PASS specific releases, deferred activation, external-change protection, exact restoration'

@@ -10,10 +10,10 @@ Write Typst in [Zed](https://zed.dev) and see the typeset document beside your s
 
 Setup downloads and installs the editor and Tinymist. You don't need to install Zed first.
 
-- **Install as a separate editor** keeps your current Zed intact. Open **Zed Typst** from Start. Choose this option if you want to try it or use both editors.
-- **Replace existing Zed** backs up your installed editor and puts Zed Typst in its place. Close Zed first. If needed, use **Select Zed.exe** to locate the original editor. Check the path before confirming. Open **Zed** as usual.
+- **Install as a separate editor** keeps Zed intact and uses separate settings and extensions. Open **Zed Typst** from Start.
+- **Replace existing Zed** backs up the editor and copies your settings, key bindings, themes, snippets, tasks and extensions. Close Zed first. If needed, use **Select Zed.exe** to locate the original editor. Open **Zed** as usual.
 
-Neither option automatically imports your settings, key bindings or extensions. Even if you choose **Replace existing Zed**, your original setup stays intact and is available again when you restore Zed.
+Setup and Manager 2.6.1 or later import settings from Zed's default Windows profile at replacement time. They skip linked development extensions and use the bundled Typst extension.
 
 Click **Install**. After installation you can delete Setup. Keep **Zed Typst Manager** for updates and recovery.
 
@@ -65,7 +65,13 @@ Edit PDF changes the matching Typst source. Use **Ctrl+Z** in the source and sav
 
 **Separate installation** — Open the original Zed directly. **More → Switch to official Zed** changes which editor the managed shortcut opens.
 
-**Replaced installation** — Close Zed and choose **More → Restore official Zed** before independently updating or uninstalling Zed. If Manager is missing, run Setup again to reinstall it or restore the original editor from backup. Keep the recovery folder until restoration is complete.
+**Replaced installation** — Close Zed and choose **More → Restore official Zed**. If your settings were imported during replacement, Manager asks whether to keep your changes.
+
+- **Yes** applies your settings and extension changes to Zed.
+- **No** restores the editor and leaves its original settings and extensions intact.
+- **Cancel** keeps Zed Typst in place.
+
+Restore Zed before updating or reinstalling it separately. If Manager is missing, run Setup again to reinstall Manager or restore Zed.
 
 <details>
 <summary>Remove Zed Typst</summary>

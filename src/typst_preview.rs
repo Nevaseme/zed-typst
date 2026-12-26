@@ -113,9 +113,9 @@ fn program_dir(root: &std::path::Path) -> PathBuf {
         .unwrap_or_else(|| root.to_owned())
 }
 
-// The integrated install replaces just Zed.exe.
-fn integrated_slot() -> Option<PathBuf> {
-    static SLOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+// The executable, tools and profile must refer to a single integration record.
+fn integrated_paths() -> Option<&'static (PathBuf, PathBuf)> {
+    static SLOT: std::sync::OnceLock<Option<(PathBuf, PathBuf)>> = std::sync::OnceLock::new();
     SLOT.get_or_init(|| {
         let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
         let root = local.join("ZedTypst");
@@ -140,15 +140,44 @@ fn integrated_slot() -> Option<PathBuf> {
         if slot.len() != 16 || !slot.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        Some(program_dir(&root).join("versions").join(slot))
+        let profile = match config.get("profile").and_then(Value::as_str) {
+            Some(id) if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                root.join("profiles").join(id)
+            }
+            _ => root.join("data"), // Legacy and repaired installations.
+        };
+        Some((program_dir(&root).join("versions").join(slot), profile))
     })
-    .clone()
+    .as_ref()
+}
+
+fn integrated_slot() -> Option<PathBuf> {
+    integrated_paths().map(|p| p.0.clone())
 }
 
 pub fn managed_profile() -> Option<String> {
-    integrated_slot()?;
-    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-    Some(local.join("ZedTypst").join("data").to_str()?.to_owned())
+    Some(integrated_paths()?.1.to_str()?.to_owned())
+}
+
+// Use an editor default, so an explicit user choice wins and the bundled
+// binary path never gets written into the official editor's settings.
+pub fn init_settings(cx: &mut App) {
+    let Some((slot, _)) = integrated_paths() else {
+        return settings::init(cx);
+    };
+    let binary = slot.join("runtime").join("tinymist.exe");
+    let options = json!({
+        "binary": {"path":binary, "arguments":["lsp"]},
+        "settings": {"exportPdf":"never"}
+    });
+    let defaults = settings::default_settings().replacen(
+        "\"lsp\": {",
+        &format!("\"lsp\": {{\"tinymist\": {options},"),
+        1,
+    );
+    let store = settings::SettingsStore::new(cx, &defaults);
+    cx.set_global(store);
+    settings::SettingsStore::observe_active_settings_profile_name(cx).detach();
 }
 
 fn application_dir() -> std::io::Result<PathBuf> {

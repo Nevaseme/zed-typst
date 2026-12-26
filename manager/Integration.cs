@@ -6,6 +6,7 @@ using System.Threading;
 using System.Windows.Forms;
 
 internal sealed class Integration {
+    public string profile {get;set;}
     public string slot {get;set;}
     public string installDir {get;set;}
     public string executable {get;set;}
@@ -93,8 +94,8 @@ internal static partial class Manager {
         return true;
 #else
         return MessageBox.Show(InstallPath+"\n\n"+I18n.T(
-            "Zed を終了してください。元の本体をバックアップし、Zed Typst に置き換えます。設定は別に保存します。Manager の「公式 Zed に戻す」で復元できます。続けますか？",
-            "Close Zed first. Manager will back up the original editor and replace it with Zed Typst. Settings stay separate. Use Restore official Zed to undo this change. Continue?"),
+            "Zed を終了してください。公式版をバックアップし、設定と拡張機能をコピーして Zed Typst に置き換えます。公式版に戻すときに、変更を引き継ぐか選べます。続けますか？",
+            "Close Zed first. Manager will back up Zed, copy your settings and extensions, and replace the editor. When restoring Zed you can choose whether to keep your changes. Continue?"),
             "Zed Typst Manager",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)==DialogResult.Yes;
 #endif
     }
@@ -172,10 +173,14 @@ internal static partial class Manager {
         string original=Feed.Hash(InstallPath);
         CheckOfficial();
         if(InUse())throw new IOException(I18n.T("Zed を終了してから再試行してください。","Close Zed and try again."));
+        var meta=new Integration{executable=InstallPath,slot=s.Active().directory,original=original,installed=Feed.Hash(file)};
+        if(ControllerVersion(s.Active())<ProfileMinimum)throw new IOException(SeparateOnly);
+        meta.profile=Guid.NewGuid().ToString("N");
+        ImportProfile(meta);
+        PrepareTypst(ProfilePath(meta),s.Active().PathName(),Feed.Read<Package>(Path.Combine(s.Active().PathName(),"package.json")));
         Directory.CreateDirectory(Recovery);
         CopyMissing(InstallPath,Backup);
         if(Feed.Hash(Backup)!=original)throw new IOException(Changed);
-        var meta=new Integration{executable=InstallPath,slot=s.Active().directory,original=original,installed=Feed.Hash(file)};
         RecordIntegration(meta);
         try{
             Swap(file,original,meta.installed);
@@ -188,21 +193,25 @@ internal static partial class Manager {
             throw;
         }
     }
-    static void RestoreOfficial(){
+    static bool RestoreOfficial(){
         selectedEditor=InstallPath;
         CheckPaths();
         var meta=ReadIntegration();
         string now=Feed.Hash(InstallPath);
         if(Feed.Hash(Backup)!=meta.original)throw new IOException(Changed);
-        if(now!=meta.original){
-            if(now!=meta.installed&&now!=meta.prior)throw new IOException(Changed);
-            Swap(Backup,now,meta.original);
-        }
+        if(now!=meta.original&&now!=meta.installed&&now!=meta.prior)throw new IOException(Changed);
+        var choice=ChooseRestore(meta);
+        if(choice==DialogResult.Cancel)return false;
+        if(InUse())throw new IOException(I18n.T("Zed を終了してから再試行してください。","Close Zed and try again."));
+        Action restore=()=>{if(now!=meta.original)Swap(Backup,now,meta.original);};
+        if(choice==DialogResult.Yes)KeepProfile(meta,restore);
+        else restore();
         if(Feed.Hash(InstallPath)!=meta.original)throw new IOException(Changed);
         File.Delete(Queue);
         File.Delete(Marker);
         File.Delete(Record);
         File.Delete(Backup);
+        return true;
     }
     // The running editor owns its old slot until it exits. Keep the new
     // selection durable and retry at shutdown or on the next Manager launch.
@@ -230,7 +239,7 @@ internal static partial class Manager {
             }
             ValidateSlot(s.Active());
             string file=EditorFile(s.Active());
-            var next=new Integration{executable=InstallPath,slot=s.Active().directory,original=meta.original,installed=Feed.Hash(file),prior=now};
+            var next=new Integration{profile=meta.profile,executable=InstallPath,slot=s.Active().directory,original=meta.original,installed=Feed.Hash(file),prior=now};
             RecordIntegration(next);
             try{if(next.installed!=now)Swap(file,now,next.installed);}
             catch{

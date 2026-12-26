@@ -89,7 +89,6 @@ internal sealed class MainForm:ManagerWindow {
         options.Items.Add(new ToolStripSeparator());
         integrate=Item(I18n.T("既存の Zed に導入…","Install in existing Zed…"),()=>{var path=Manager.PickEditor(this);if(path!=null)Start("integrate",path);});
         change=Item(I18n.T("公式 Zed に切り替え","Switch to official Zed"),()=>{
-            if(Manager.Integrated&&!Confirm(I18n.T("Zed を終了してください。バックアップから公式 Zed を復元しますか？","Close Zed first. Restore the original executable from backup?")))return;
             Start(Manager.State().tabs?"official":"tabs");
         });
         versions=Item(I18n.T("バージョンを選択…","Choose version…"),SelectVersion);

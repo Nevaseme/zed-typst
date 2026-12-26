@@ -75,9 +75,8 @@ internal sealed class SetupForm:Form {
         language.LinkClicked+=(o,e)=>Safe(()=>{I18n.Switch();RefreshPage();});
         manage.LinkClicked+=(o,e)=>Safe(()=>{
             if(!repair){Manager.OpenManager();Close();return;}
-            if(MessageBox.Show(this,T("Zed を終了し、元の公式 Zed を復元しますか？","Close Zed first. Restore the original Zed executable?"),
-                Text,MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
             if(Manager.RestoreFromSetup()!=0)throw new IOException(T("更新の終了を待ってください。","Wait for the update to finish."));
+            if(Manager.Integrated)return;
             RefreshPage();
             status.Text=T("公式 Zed を復元しました。","Official Zed restored.");
         });
@@ -120,7 +119,7 @@ internal sealed class SetupForm:Form {
     void ShowChoice(){
         status.Text=!here.Checked?T("今の Zed と設定はそのまま残ります。","Your current Zed and its settings stay in place."):
             editor==null?T("置き換える公式 Zed の Zed.exe を選択してください。","Select the installed Zed.exe to replace."):
-            T("バックアップ後に置き換えます。","Will back up and replace")+Environment.NewLine+editor;
+            T("設定と拡張機能を引き継ぎます。","Your settings and extensions will be copied.")+Environment.NewLine+editor;
     }
     void Browse(){
         using(var picker=new FolderBrowserDialog{Description=T("インストール先のフォルダーを選択","Choose an installation folder"),ShowNewFolderButton=true}){

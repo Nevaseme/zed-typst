@@ -41,10 +41,22 @@ $manifest = Add-At $manifest "[target.'cfg(target_os = ""windows"")'.dependencie
 $main = Read-Original 'crates/zed/src/main.rs'
 $main = Add-At $main '    let args = Args::parse();' ($lf+'    #[cfg(target_os = "windows")]'+$lf+'    let args = { let mut args = args; if args.user_data_dir.is_none() { args.user_data_dir = typst_preview::managed_profile(); } args };')
 $main = Add-At $main 'mod zed;' ($lf + '#[cfg(target_os = "windows")]' + $lf + 'mod typst_preview;')
+$main = Add-At $main '        settings::init(cx);' ('        #[cfg(target_os = "windows")]' + $lf + '        typst_preview::init_settings(cx);' + $lf + '        #[cfg(not(target_os = "windows"))]' + $lf) -Before
 $main = Add-At $main '        svg_preview::init(cx);' ($lf + '        #[cfg(target_os = "windows")]' + $lf + '        typst_preview::init(cx);')
 $toolbarName = 'crates/zed/src/zed/quick_action_bar/preview.rs'
 $toolbar = Add-At (Read-Original $toolbarName) '        let preview_target = if let Some(editor) = &editor' ((Get-Content -LiteralPath "$PSScriptRoot/src/toolbar.rs.inc" -Raw) + $lf) -Before
-# The Manager installs keybindings in its private profile only.
+# Load preview shortcuts before the user's keymap. A copied keymap must
+# remain byte-for-byte portable back to official Zed.
+$keys = 'assets/keymaps/default-windows.json'
+$stock = (Read-Original $keys).TrimEnd()
+if (!$stock.EndsWith(']') -or !$stock.Substring(0,$stock.Length-1).TrimEnd().EndsWith(',')) { throw 'Unexpected Windows keymap' }
+$previewKeys = @'
+  {"context":"Editor && extension == typ","bindings":{"ctrl-k v":"typst::OpenPreviewToTheSide","f8":"typst::OpenPreviewToTheSide"}},
+  {"context":"Editor && (extension == md || extension == markdown || extension == mdwn || extension == mdc || extension == mdx)","bindings":{"ctrl-k v":"markdown::OpenPreviewToTheSide","f8":"markdown::OpenPreviewToTheSide"}}
+]
+'@
+Write-IfDifferent $keys ($stock.Substring(0,$stock.Length-1) + $previewKeys + $lf)
+if (([regex]::Matches((Read-Original 'assets/settings/default.json'), '"lsp": \{')).Count -ne 1) { throw 'Unexpected language server defaults' }
 foreach ($entry in @(
     @('crates/release_channel/src/lib.rs','ReleaseChannel::Dev => "Zed Dev"','ReleaseChannel::Dev => "Zed Typst"'),
     @('crates/windows_resources/src/windows_resources.rs','"app-icon-dev.ico", "Zed Dev"','"app-icon-dev.ico", "Zed Typst"')

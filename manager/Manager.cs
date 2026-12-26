@@ -17,7 +17,7 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Zed Typst Manager")]
 #endif
 [assembly: AssemblyProduct("Zed Typst")]
-[assembly: AssemblyVersion("2.6.0.0")]
+[assembly: AssemblyVersion("2.6.1.0")]
 // csc.exe does not emit this attribute automatically. Let Windows negotiate TLS.
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
@@ -219,7 +219,7 @@ internal static partial class Manager {
         if(tabs){
             start.EnvironmentVariables["ZED_TYPST_MANAGED"]="1";
             start.EnvironmentVariables.Remove("ZED_SERVER_URL");
-            start.Arguments="--user-data-dir "+Quote(Data);
+            start.Arguments="--user-data-dir "+Quote(Integrated?ProfilePath(ReadIntegration()):Data);
         }
         if(!String.IsNullOrEmpty(path)){
             path=Path.GetFullPath(path);
@@ -232,8 +232,9 @@ internal static partial class Manager {
     static void CopyMissing(string source,string target){
         if(File.Exists(target))return;
         Directory.CreateDirectory(Path.GetDirectoryName(target));
-        var tmp=target+"."+Guid.NewGuid().ToString("N")+".new";
-        File.Copy(source,tmp);File.Move(tmp,target);
+        var tmp=Path.Combine(Path.GetDirectoryName(target),Path.GetRandomFileName());
+        File.Copy(source,tmp);
+        try{File.Move(tmp,target);}finally{if(File.Exists(tmp))File.Delete(tmp);}
     }
     const string TypstKeys=
         "{\"context\":\"Editor && extension == typ\",\"bindings\":{\"ctrl-k v\":\"typst::OpenPreviewToTheSide\",\"f8\":\"typst::OpenPreviewToTheSide\"}}";
@@ -270,9 +271,14 @@ internal static partial class Manager {
             var temp=server+"."+Guid.NewGuid().ToString("N")+".new";
             File.Copy(exe,temp);File.Replace(temp,server,null);
         }else CopyMissing(exe,server);
-        var ext=Path.Combine(Data,@"extensions\installed\typst");
-        foreach(string key in p.files.Keys.Where(x=>x.StartsWith("runtime/typst/",StringComparison.Ordinal))){
-            CopyMissing(Path.Combine(dir,key),Path.Combine(ext,key.Substring("runtime/typst/".Length)));
+        PrepareTypst(Data,dir,p);
+        if(Integrated){
+            var meta=ReadIntegration();
+            var profile=ProfilePath(meta);
+            if(profile!=Data){
+                if(!Directory.Exists(profile))ImportProfile(meta);
+                PrepareTypst(profile,dir,p);
+            }
         }
         Thread.Sleep(40);
         CopyMissing(Path.Combine(dir,"typst-index.inc"),Path.Combine(Data,@"extensions\index.json"));
@@ -588,7 +594,10 @@ internal static partial class Manager {
                     Progress(s.auto?I18n.T("自動更新を再開しました。","Automatic updates resumed."):I18n.T("自動更新を一時停止しました。","Automatic updates paused."));break;
                 case "official":
                     if(Official==null)throw new FileNotFoundException(I18n.T("公式 Zed が見つかりません。","Official Zed was not found."));
-                    if(Integrated){s.officialPath=InstallPath;RestoreOfficial();}
+                    if(Integrated){
+                        s.officialPath=InstallPath;
+                        if(!RestoreOfficial()){Progress(I18n.T("キャンセルしました。","Cancelled."),100);return 0;}
+                    }
                     s.tabs=false;Save("state.json",s);Progress(I18n.T("公式 Zed に切り替えました。","Switched to official Zed."));break;
                 case "tabs":
                     if(s.current==null)throw new Exception(I18n.T("Zed Typst が未インストールです。","Zed Typst is not installed."));
