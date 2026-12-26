@@ -2,7 +2,7 @@
 
 [English](BUILDING.md) · 日本語
 
-Windows x64、PowerShell 7、Git、Python 3.11 以降、Rustup、Visual Studio の C++ ツール、Windows SDK、.NET Framework 4.8、WebView2 Runtime を使用します。C++ の Spectre 対策ライブラリも必要です。
+Windows x64、PowerShell 7、Git、Python 3.11 以降、Rustup、Visual Studio の C++ ツール、Windows SDK、.NET Framework 4.8 を使用します。C++ の Spectre 対策ライブラリも必要です。
 
 ## ローカルでの確認
 
@@ -27,14 +27,14 @@ python builder/core.py check-package
 | 変更内容 | 処理 |
 | --- | --- |
 | Zed の版・コミット、Rust コード、パッチ、本体のビルド手順 | 本体をビルド |
-| Setup、Manager、TypstTools、`preview/` の HTML・JavaScript、パッケージ作成手順 | 公開済みの本体と対応ソースを再利用して再梱包 |
+| Setup、Manager、TypstTools、パッケージ作成手順 | 公開済みの本体と対応ソースを再利用して再梱包 |
 | ビルド入力に変更なし | 公開せず終了 |
 
 判定対象は [builder/core.py](builder/core.py) の `EDITOR_INPUTS` と `PACKAGE_INPUTS` です。初回や互換性を確認できない場合は本体をビルドします。手動実行の `force` で再ビルドを指定できます。
 
 [Publish Windows release](.github/workflows/publish.yml) は再利用時に変更不可のリリースタグを指定し、GitHub のハッシュと `BUILD.json` の各ファイルのハッシュを照合します。公開前に新しい ZIP からの本体の復元、導入・更新・切り戻しをテストします。手動で再梱包する場合は保存期間内の成功したビルドの実行 ID を `build_id` に指定できます。
 
-PDF 編集画面とズーム処理は `app/preview-v2/` から読み込みます。Rust と JavaScript 間の通信に互換性のない変更を加える場合は本体側も更新し、両方を同時に配布してください。
+PDF の描画と文字抽出には同梱の PDFium を使います。Rust と TypstTools 間の通信に互換性のない変更を加える場合は本体側も更新し、両方を同時に配布してください。
 
 通常のビルドは sccache を使います。キャッシュの起動に失敗した場合は通常の Cargo ビルドに戻ります。手動の `force` ではキャッシュを使用しません。
 

@@ -2,7 +2,7 @@
 
 English · [日本語](BUILDING.ja.md)
 
-Use Windows x64 with PowerShell 7, Git, Python 3.11 or newer, Rustup, Visual Studio C++ tools with Spectre-mitigated libraries, Windows SDK, .NET Framework 4.8 and the WebView2 Runtime.
+Use Windows x64 with PowerShell 7, Git, Python 3.11 or newer, Rustup, Visual Studio C++ tools with Spectre-mitigated libraries, Windows SDK and .NET Framework 4.8.
 
 ## Local build
 
@@ -25,8 +25,8 @@ Distribution files go into `out/release`. Run `./builder/Build-Manager.ps1` to c
 [Build editor](.github/workflows/build.yml) compares upstream stable Zed with the latest distribution on pushes to main, on manual dispatch and daily at 01:23, 09:23 and 17:23 UTC. [builder/core.py](builder/core.py) lists the inputs.
 
 - An upstream revision or editor input change triggers compilation. Ordinary builds use sccache when available. Manual `force` bypasses it.
-- Changes confined to Manager, TypstTools, preview assets or packaging can reuse the published editor and matching sources.
-- Unchanged inputs skip publication. Incompatible changes to the Rust and JavaScript protocol require a new editor and matching assets.
+- Changes confined to Manager, TypstTools or packaging can reuse the published editor and matching sources.
+- Unchanged inputs skip publication. When changing the PDF protocol, keep the Rust viewer and the TypstTools helper compatible. The package includes PDFium.
 
 [Publish Windows release](.github/workflows/publish.yml) verifies the hashes from GitHub and `BUILD.json`, tests recovery, installation, updates and rollback, then publishes immutable release assets. Manual packaging accepts the `build_id` of a successful run whose artifacts have not expired. [Measure Rust build cache](.github/workflows/cache-benchmark.yml) compares cold and warm builds and publishes no release.
 

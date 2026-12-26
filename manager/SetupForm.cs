@@ -10,7 +10,9 @@ internal sealed class SetupForm:Form {
     readonly Color accent=Color.FromArgb(10,99,87);
     readonly Label heading=new Label(),caption=new Label(),status=new Label();
     readonly TextBox folder=new TextBox();
-    readonly CheckBox here=new CheckBox();
+    readonly RadioButton here=new RadioButton(),separate=new RadioButton{Checked=true};
+    readonly Button choose=new Button();
+    string editor;
     readonly ProgressBar progress=new ProgressBar();
     readonly Button browse=new Button(),action=new Button();
     readonly LinkLabel language=new LinkLabel(),manage=new LinkLabel();
@@ -38,7 +40,7 @@ internal sealed class SetupForm:Form {
         FormBorderStyle=FormBorderStyle.FixedSingle;MaximizeBox=false;
         StartPosition=FormStartPosition.CenterScreen;
         BackColor=Color.White;ForeColor=Color.FromArgb(27,39,43);
-        ClientSize=new Size(536,263);
+        ClientSize=new Size(536,305);
         heading.Font=new Font(Font.FontFamily,13,FontStyle.Bold);
         Place(heading,22,16,475,32);
         Place(caption,23,58,471,23);
@@ -46,20 +48,28 @@ internal sealed class SetupForm:Form {
         Place(folder,24,85,372,28);
         Style(browse,false);
         Place(browse,406,82,106,33);
-        Place(here,24,120,488,28);
+        Place(separate,24,121,488,27);
+        Place(here,24,152,339,28);
+        Style(choose,false);Place(choose,375,150,137,32);
+        editor=File.Exists(Manager.InstallPath)?Manager.InstallPath:null;
+        choose.Click+=(o,e)=>Safe(()=>{
+            string path=Manager.PickEditor(this);
+            if(path!=null){editor=path;here.Checked=true;ShowChoice();}
+        });
+        here.CheckedChanged+=(o,e)=>{if(!ready)ShowChoice();};
         status.ForeColor=Color.FromArgb(77,91,96);
         status.AutoEllipsis=true;status.UseMnemonic=false;
-        Place(status,23,151,490,45);
+        Place(status,23,190,490,47);
         progress.Visible=false;
-        Place(progress,24,198,488,5);
+        Place(progress,24,239,488,5);
         foreach(var link in new[]{language,manage}){
             link.LinkColor=accent;link.ActiveLinkColor=ForeColor;
             link.LinkBehavior=LinkBehavior.HoverUnderline;
         }
-        Place(language,22,219,97,25);
-        Place(manage,135,219,190,25);
+        Place(language,22,261,97,25);
+        Place(manage,135,261,190,25);
         Style(action,true);
-        Place(action,337,211,175,36);
+        Place(action,337,253,175,36);
         AcceptButton=action;
         browse.Click+=(o,e)=>Safe(Browse);
         language.LinkClicked+=(o,e)=>Safe(()=>{I18n.Switch();RefreshPage();});
@@ -94,8 +104,10 @@ internal sealed class SetupForm:Form {
         folder.ReadOnly=ready;
         browse.Visible=!ready;
         folder.Width=ready?browse.Right-folder.Left:browse.Left-folder.Left-10;
-        here.Visible=!ready&&File.Exists(Manager.InstallPath);
-        here.Text=T("既存の Zed に導入する","Install in existing Zed");
+        separate.Visible=here.Visible=choose.Visible=!ready;
+        separate.Text=T("別のエディタとして追加する","Install as a separate editor");
+        choose.Text=T("Zed.exe を選択…","Select Zed.exe…");
+        here.Text=T("今の Zed を置き換える","Replace existing Zed");
         language.Text=I18n.English?"日本語":"English";
         manage.Text=repair?T("公式 Zed に戻す","Restore official Zed"):T("Manager を開く","Open Manager");
         manage.Visible=ready&&(!repair||Manager.Integrated);
@@ -103,6 +115,12 @@ internal sealed class SetupForm:Form {
         if(repair)action.Text=T("再インストール","Reinstall");
         status.Text=repair?T("Manager を復元できます。","Reinstall to restore Manager."):ready?T("次回からはスタートメニューから起動できます。","You can open the editor and Manager from Start."):
             T("アプリ本体の保存先です。設定はユーザーごとに保存されます。","Settings stay in your Windows user profile.");
+        if(!ready)ShowChoice();
+    }
+    void ShowChoice(){
+        status.Text=!here.Checked?T("今の Zed と設定はそのまま残ります。","Your current Zed and its settings stay in place."):
+            editor==null?T("置き換える公式 Zed の Zed.exe を選択してください。","Select the installed Zed.exe to replace."):
+            T("バックアップ後に置き換えます。","Will back up and replace")+Environment.NewLine+editor;
     }
     void Browse(){
         using(var picker=new FolderBrowserDialog{Description=T("インストール先のフォルダーを選択","Choose an installation folder"),ShowNewFolderButton=true}){
@@ -121,8 +139,13 @@ internal sealed class SetupForm:Form {
         if(job!=null)return;
         if(ready&&!repair){Manager.Launch(null);Close();return;}
         if(!ready&&Manager.State().current!=null){RefreshPage();return;}
-        job=Manager.StartInstall(folder.Text.Trim(),here.Checked,repair);
-        manage.Enabled=folder.Enabled=browse.Enabled=here.Enabled=action.Enabled=language.Enabled=false;
+        if(!repair&&here.Checked&&editor==null){
+            editor=Manager.PickEditor(this);
+            if(editor==null)return;
+            ShowChoice();
+        }
+        job=Manager.StartInstall(folder.Text.Trim(),here.Checked,repair,editor);
+        separate.Enabled=choose.Enabled=manage.Enabled=folder.Enabled=browse.Enabled=here.Enabled=action.Enabled=language.Enabled=false;
         status.Text=T("確認中…","Checking…");
         progress.Style=ProgressBarStyle.Marquee;
         progress.Visible=true;
@@ -142,7 +165,7 @@ internal sealed class SetupForm:Form {
         timer.Stop();
         int code=job.ExitCode;
         job.Dispose();job=null;
-        manage.Enabled=folder.Enabled=browse.Enabled=here.Enabled=action.Enabled=language.Enabled=true;
+        separate.Enabled=choose.Enabled=manage.Enabled=folder.Enabled=browse.Enabled=here.Enabled=action.Enabled=language.Enabled=true;
         progress.Visible=false;
         RefreshPage();
         if(code==20)status.Text=T("別の更新処理が進行中です。","Another update is running.");

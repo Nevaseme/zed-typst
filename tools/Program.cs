@@ -85,6 +85,9 @@ namespace TypstTools {
                 if(args.Length==2 && args[0]=="test"){Tests.Run(args[1]);return 0;}
 #endif
                 Check(args.Length==4,"Open from the Zed Typst preview.");
+                if(args[0]=="pdf-frame"||args[0]=="pdf-search"){
+                    NativePdf.Run(args[1],Int32.Parse(args[2]),Int32.Parse(args[3]),args[0]=="pdf-search");return 0;
+                }
                 string mode=args[0],file=LocalPath(args[1]),root=LocalPath(args[2]);
                 CheckPath(root,file);
                 Check(String.Equals(Path.GetExtension(file),".typ",StringComparison.OrdinalIgnoreCase),"Typst source required");

@@ -21,12 +21,9 @@ CORE = ("app/Zed.exe", "app/bin/zed.exe", "app/conpty.dll", "app/x64/OpenConsole
         "licenses/LICENSE-APACHE", "licenses/LICENSE-GPL", "licenses/dependency-notices.zip",
         "licenses/RUST-PACKAGES.tsv", *SOURCES)
 LOADER = "app/WebView2Loader.dll"
-PREVIEW = ("pdf_edit.js", "pdf_edit.html", "zoom.js")
-# Keep new editor inputs under src/. The preview-v2 directory is a versioned
-# interface with the Rust host. Change the host for incompatible IPC changes.
 EDITOR_INPUTS = ("src", "Apply.ps1", "builder/Build-Editor.ps1", "builder/DrawIcon.ps1",
                  "builder/sources.py", "builder/core.py", ".github/workflows/build.yml")
-PACKAGE_INPUTS = ("manager", "tools", "licenses", "preview", "builder/Build-Manager.ps1",
+PACKAGE_INPUTS = ("manager", "tools", "licenses", "builder/Build-Manager.ps1",
                   "builder/Build-Tools.ps1", "builder/Package.py", "builder/Package.ps1")
 
 

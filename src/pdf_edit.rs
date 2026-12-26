@@ -1,99 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// PDF.js is only loaded for Edit. Keep its origin separate from live preview.
 #[path = "pdf_source.rs"]
 mod pdf_source;
 
-impl Surface {
-    fn editable(
-        handle: RawWindowHandle,
-        pdf: PathBuf,
-        page: u32,
-    ) -> Result<(Self, smol::channel::Receiver<String>)> {
-        use std::borrow::Cow;
-        use wry::http::Response;
-        let dir = application_dir()?.join("pdfjs");
-        let assets = preview_assets()?;
-        ensure!(
-            assets.join("pdf_edit.html").is_file() && assets.join("pdf_edit.js").is_file(),
-            "PDF editing files are missing. Reinstall Zed Typst."
-        );
-        ensure!(
-            dir.join("pdf.min.mjs").is_file() && dir.join("pdf.worker.min.mjs").is_file(),
-            "PDF.js is missing. Reinstall Zed Typst."
-        );
-        let cache =
-            PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Missing LOCALAPPDATA")?)
-                .join("ZedTypstLive")
-                .join("PdfEdit");
-        std::fs::create_dir_all(&cache)?;
-        let mut context = wry::WebContext::new(Some(cache));
-        let (tx, rx) = smol::channel::bounded(4);
-        let url = format!("http://zededit.localhost/index.html?{page}");
-        let allowed = url.clone();
-        let view = wry::WebViewBuilder::new_with_web_context(&mut context)
-            .with_visible(false)
-            .with_focused(false)
-            .with_devtools(false)
-            .with_clipboard(false)
-            .with_navigation_handler(move |target| target == allowed || target == "about:blank")
-            .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
-            .with_download_started_handler(|_, _| false)
-            .with_ipc_handler(move |request| {
-                if request.body().len() <= 16384 {
-                    let _ = tx.try_send(request.into_body());
-                }
-            })
-            .with_asynchronous_custom_protocol("zededit".into(), move |_, req, responder| {
-                // Fixed resources only. Never turn a URL into a filesystem path.
-                let path = req.uri().path().to_owned();
-                let pdf = pdf.clone();
-                let dir = dir.clone();
-                let assets = assets.clone();
-                std::thread::spawn(move || {
-                    let read = |path: PathBuf| std::fs::read(path).ok().map(Cow::Owned);
-                    let (kind, bytes): (&str, Option<Cow<'static, [u8]>>) = match path.as_str() {
-                        "/index.html" => (
-                            "text/html; charset=utf-8",
-                            read(assets.join("pdf_edit.html")),
-                        ),
-                        "/edit.js" => (
-                            "text/javascript; charset=utf-8",
-                            read(assets.join("pdf_edit.js")),
-                        ),
-                        "/pdf.min.mjs" => ("text/javascript", read(dir.join("pdf.min.mjs"))),
-                        "/pdf.worker.min.mjs" => {
-                            ("text/javascript", read(dir.join("pdf.worker.min.mjs")))
-                        }
-                        "/paper.pdf" => ("application/pdf", read(pdf)),
-                        _ => ("text/plain", None),
-                    };
-                    responder.respond(
-                        Response::builder()
-                            .status(if bytes.is_some() { 200 } else { 404 })
-                            .header("Content-Type", kind)
-                            .header("Cache-Control", "no-store")
-                            .header("X-Content-Type-Options", "nosniff")
-                            .body(bytes.unwrap_or_default())
-                            .unwrap(),
-                    );
-                });
-            })
-            .with_url(&url)
-            .build_as_child(&Parent(handle))?;
-        Ok((
-            Self {
-                view,
-                bounds: Cell::new(None),
-                clicked: Rc::new(Cell::new(None)),
-            },
-            rx,
-        ))
-    }
-}
-
 struct PdfSession {
     owner: WeakEntity<Preview>,
-    surface: std::rc::Weak<Surface>,
+    surface: WeakEntity<Live>,
     path: PathBuf,
     root: PathBuf,
     stamp: String,
@@ -106,9 +17,9 @@ impl PdfSession {
                 && !p.failed
                 && p.pdf_job.is_none()
                 && path_of(&p.root, cx).as_ref() == Some(&self.path)
-                && p.surface
+                && p.live
                     .as_ref()
-                    .is_some_and(|s| self.surface.ptr_eq(&Rc::downgrade(s)))
+                    .is_some_and(|s| self.surface.entity_id() == s.entity_id())
                 && workspace_root(&p.project, &self.path, cx)? == self.root,
             "PDF が変わりました。再読み込みしてください。"
         );
@@ -169,10 +80,34 @@ impl PdfSession {
             .await?;
         let file = target.file.clone();
         let literal = target.source[target.span.clone()].to_owned();
-        self.owner.update(cx, |p, cx| self.current(p, cx))??;
+        // Clicking the preview makes its pane active. Opening a file in the
+        // default pane would replace the preview before its input can focus.
+        let (pane, path) = self.owner.update(cx, |p, cx| {
+            self.current(p, cx)?;
+            let editor = p
+                .root_editor(cx)
+                .or_else(|| p.editor.upgrade())
+                .context("原稿を開いてからもう一度お試しください。")?;
+            let pane = ws
+                .read(cx)
+                .pane_for_item_id(editor.entity_id())
+                .context("原稿のペインが見つかりません。")?;
+            ensure!(
+                ws.read(cx)
+                    .pane_for_item_id(self.owner.entity_id())
+                    .is_none_or(|v| v != pane),
+                "原稿とプレビューを別のペインに開いてください。"
+            );
+            let path = p
+                .project
+                .read(cx)
+                .project_path_for_absolute_path(&file, cx)
+                .context("原稿を開けません。")?;
+            anyhow::Ok((pane, path))
+        })??;
         let item = ws
             .update_in(cx, |ws, win, cx| {
-                ws.open_abs_path(file, Default::default(), win, cx)
+                ws.open_path(path, Some(pane.downgrade()), false, win, cx)
             })?
             .await?;
         let ed = item.downcast::<Editor>().context("原稿を開けません。")?;
@@ -250,7 +185,7 @@ impl Preview {
         win: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(surface) = self.surface.as_ref().map(Rc::downgrade) else {
+        let Some(surface) = self.live.as_ref().map(|v| v.downgrade()) else {
             return;
         };
         cx.spawn_in(win, async move |owner, cx| {
@@ -284,9 +219,9 @@ impl Preview {
                         .await
                 };
                 let Ok(Some(view)) = session.owner.update(cx, |p, _| {
-                    p.surface
+                    p.live
                         .as_ref()
-                        .filter(|s| session.surface.ptr_eq(&Rc::downgrade(s)))
+                        .filter(|s| session.surface.entity_id() == s.entity_id())
                         .cloned()
                 }) else {
                     break;
@@ -305,10 +240,7 @@ impl Preview {
                         (false, e.to_string(), None)
                     }
                 };
-                let reply = serde_json::to_string(&(id, ok, note, literal)).unwrap();
-                view.view
-                    .evaluate_script(&format!("window.pdfReply?.(...{reply})"))
-                    .log_err();
+                view.update(cx, |v, cx| v.reply(id, ok, note, literal, cx));
                 if applying && ok {
                     break;
                 }

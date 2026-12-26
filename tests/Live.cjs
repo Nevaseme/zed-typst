@@ -5,16 +5,17 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
-const { spawn } = require("node:child_process");
+const { spawn, execFileSync } = require("node:child_process");
 const { setTimeout: delay } = require("node:timers/promises");
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "zed-typst-live-"));
 const main = path.join(root, "main.typ");
 const chapter = path.join(root, "章.typ");
+const saved = path.join(root, "手元のコピー.pdf");
 const uri = pathToFileURL(chapter).href;
 const source = color => 'Alpha preview\n\n#rect(width: 50pt, height: 25pt, fill: rgb("' + color + '"))';
 const original = source("ef2626");
-fs.writeFileSync(main, 'First page\n#pagebreak()\n#include "章.typ"');
+fs.writeFileSync(main, 'First page #link("https://example.com/")[Reference]\n#pagebreak()\n#include "章.typ"');
 fs.writeFileSync(chapter, original);
 
 const server = spawn(path.resolve(process.argv[2]), ["lsp"], { cwd: root, windowsHide: true });
@@ -59,6 +60,39 @@ server.stdout.on("data", chunk => {
 });
 
 const command = (command, ...args) => request("workspace/executeCommand", {command, arguments:args});
+async function checkPdf() {
+    const result = await command("tinymist.exportPdf", main, {}, {write:false});
+    const pdf = Buffer.from(result.data, "base64");
+    assert.equal(pdf.subarray(0,5).toString(), "%PDF-");
+    assert.ok(!fs.existsSync(path.join(root, "main.pdf")));
+    if (!process.argv[3]) return;
+    const run = (args, input) => execFileSync(process.argv[3], args, {input, windowsHide:true, timeout:15000});
+    function pack(bytes) {
+        const size = Buffer.alloc(4);
+        size.writeUInt32LE(bytes.length);
+        return Buffer.concat([size, bytes]);
+    }
+    function frame(file, page, width, data) {
+        const out = run(["pdf-frame",file,String(page),String(width)], data);
+        const end = 4 + out.readUInt32LE();
+        const [count,w,h,glyphs,links] = JSON.parse(out.subarray(4,end).toString());
+        assert.equal(count, 2);
+        assert.equal(out.length-end, width*Math.ceil(width*h/w)*4);
+        assert.ok(glyphs.length);
+        return {text:glyphs.map(g=>String.fromCodePoint(g[0])).join(""), links};
+    }
+    const first = frame("-",0,0,pack(pdf));
+    assert.ok(first.links.some(l=>l[4] === "https://example.com/"));
+    fs.writeFileSync(saved, pdf);
+    const second = frame(saved,1,256);
+    assert.match(second.text,/Alpha/);
+    const hits = JSON.parse(run(["pdf-search",saved,"0","0"],pack(Buffer.from("alpha"))));
+    assert.equal(hits.length,1);
+    assert.equal(hits[0][0],1);
+    assert.equal(second.text.slice(hits[0][1],hits[0][2]), "Alpha");
+    assert.deepEqual(fs.readFileSync(saved),pdf);
+    console.log("PASS in-memory PDF, links, rendered page, text and search offsets");
+}
 async function until(check, name) {
     for (let i=0; i<400; i++) {
         if (check()) return;
@@ -104,6 +138,7 @@ async function run() {
         contentChanges:[{text:source("243af2")}]}});
     await until(() => frame > previous, "unsaved update");
     await checkPage("243af2");
+    await checkPdf();
     assert.equal(fs.readFileSync(chapter,"utf8"),original);
 
     // Wait for a new frame for each edit, then export the visible page once.
@@ -136,6 +171,6 @@ run().catch(e => {console.error(e); process.exitCode=1;}).finally(async () => {
     socket?.close();
     if (server.exitCode === null) server.kill();
     await closed;
-    for (const file of [main,chapter]) fs.unlinkSync(file);
+    for (const file of [main,chapter,saved]) if (fs.existsSync(file)) fs.unlinkSync(file);
     fs.rmdirSync(root);
 });

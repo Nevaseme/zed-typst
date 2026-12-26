@@ -44,19 +44,22 @@ for f in ("app/Zed.exe","app/bin/zed.exe","app/x64/OpenConsole.exe","app/conpty.
            "licenses/dependency-notices.zip","licenses/RUST-PACKAGES.tsv"):
     if f.endswith('DEPENDENCIES-NOTICE.txt'):add(f,root/f)
     else:add(f,core/f)
-if (core/"app/WebView2Loader.dll").exists():add("app/WebView2Loader.dll",core/"app/WebView2Loader.dll")
-for name in editor.PREVIEW:
-    add("app/preview-v2/"+name,root/"preview"/name)
 for f in ("conpty-LICENSE.txt","conpty-NOTICE.md.txt","tinymist-LICENSE.txt","tree-sitter-typst-LICENSE.txt","typst-zed-LICENSE.txt","ratex-LICENSE.txt"):
     add("licenses/"+f,root/"licenses"/f)
-require(sha(tools/"pdfjs.tgz")=="7461aefcd27c4ef0dd76f9ca5760f09466eb6b3f934432670c12132e7b3d6faa","PDF.js checksum")
-with tarfile.open(tools/"pdfjs.tgz") as archive:
-    for name in ("pdf.min.mjs","pdf.worker.min.mjs","LICENSE"):
-        member=archive.getmember("package/"+("" if name=="LICENSE" else "build/")+name)
-        require(member.isfile(),"PDF.js file")
-        p=tools/("pdfjs-"+name)
-        p.write_bytes(archive.extractfile(member).read())
-        add("licenses/pdfjs-LICENSE.txt" if name=="LICENSE" else "app/pdfjs/"+name,p)
+pdfium=tools/"pdfium-win-x64.tgz"
+require(sha(pdfium)=="87e9e231c61305fb571cd18e2fa19f9d95a2f3604bd2214a82153da9bfaebdfa","PDFium checksum")
+with tarfile.open(pdfium) as archive:
+    dll=archive.getmember("bin/pdfium.dll")
+    require(dll.isfile(),"PDFium DLL")
+    (tools/"pdfium.dll").write_bytes(archive.extractfile(dll).read())
+    add("app/pdfium.dll",tools/"pdfium.dll")
+    with zipfile.ZipFile(tools/"pdfium-notices.zip","w",zipfile.ZIP_DEFLATED) as notices:
+        for member in archive:
+            if member.isfile() and (member.name in ("LICENSE","VERSION","revinfo.json","args.gn") or
+                    re.fullmatch(r"licenses/[-.\w]+",member.name)):
+                notices.writestr(member.name,archive.extractfile(member).read())
+        require("LICENSE" in notices.namelist() and "licenses/pdfium.txt" in notices.namelist(),"Missing PDFium notices")
+    add("licenses/pdfium-notices.zip",tools/"pdfium-notices.zip")
 manager="Zed-Typst-Manager.exe"
 setup="Zed-Typst-Setup.exe"
 shutil.copyfile(root/"out"/setup,dest/setup)
@@ -79,7 +82,7 @@ for fn in ("editor-sources.zip","dependency-sources.zip"):
         require(z.testzip() is None,"Damaged "+fn)
         if fn.startswith("editor"):
             require(hashlib.sha256(z.read("editor/Cargo.lock")).hexdigest()==build["cargoLockSha256"],"Lock mismatch")
-            modules=["editor/crates/zed/src/"+f for f in ("typst_preview.rs","typst_tools.rs","pdf_edit.rs","pdf_source.rs","live_pages.rs","live_preview.rs")]
+            modules=["editor/crates/zed/src/"+f for f in ("typst_preview.rs","typst_tools.rs","pdf_edit.rs","pdf_source.rs","live_pages.rs","live_preview.rs","native_pdf.rs")]
             modules+=["editor/crates/settings_ui/src/typst_features.rs"]
             modules+=["editor/crates/markdown/src/"+f for f in ("markdown_math.rs","math_delimiters.rs","math_raster.rs")]
             for name in modules:
@@ -90,12 +93,12 @@ require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",args.manager_version),"Manager ve
 add("app/TypstTools.exe",root/"out/TypstTools.exe")
 build.update(tag=args.tag,builderCommit=build.get("builderCommit",args.builder),managerVersion=args.manager_version,
              packageKey=editor.package_key(build["coreKey"]),
-             runtime={"tinymist":"0.15.14","typst":"0.2.2","pdfjs":"6.5.438"})
+             runtime={"tinymist":"0.15.14","typst":"0.2.2","pdfium":"8230"})
 (dest/"BUILD.json").write_text(json.dumps(build,indent=2)+"\n",encoding="utf-8")
 manifest={"version":ver,"tag":args.tag,"commit":build["commit"],"protocol":1,
           "files":{name:sha(p) for name,p in sorted(files.items())}}
 reusable={"app/Zed.exe","app/bin/zed.exe","app/conpty.dll","app/x64/OpenConsole.exe",
-          "runtime/tinymist.exe","app/pdfjs/pdf.min.mjs","app/pdfjs/pdf.worker.min.mjs"}
+          "runtime/tinymist.exe","app/pdfium.dll"}
 require(reusable <= files.keys(), "Missing reusable files")
 patch="Zed-Typst-Update-x64-"+manifest["files"]["app/Zed.exe"]+".zip"
 for archive,skip in ((editor.PACKAGE, set()),(patch, reusable)):

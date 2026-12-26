@@ -4,12 +4,10 @@ using System.Drawing;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
-internal sealed class Versions:Form {
-    readonly ListBox list=new ListBox{Dock=DockStyle.Fill,DisplayMember="Title",IntegralHeight=false};
-    readonly Label hint=new Label{Dock=DockStyle.Top,Height=38,TextAlign=ContentAlignment.MiddleLeft};
-    readonly Button back=new Button{AutoSize=true,Text=I18n.T("前へ","Previous")};
-    readonly Button more=new Button{AutoSize=true,Text=I18n.T("次へ","Next")};
-    readonly Button use=new Button{AutoSize=true,Text=I18n.T("選択","Select"),DialogResult=DialogResult.OK};
+internal sealed class Versions:ManagerWindow {
+    readonly ListBox list=new ListBox{DisplayMember="Title",IntegralHeight=false,BorderStyle=BorderStyle.FixedSingle};
+    readonly Label hint=new Label{TextAlign=ContentAlignment.MiddleLeft,AutoEllipsis=true,UseMnemonic=false};
+    readonly Command back,more,use;
     readonly string current;
     int page;
     sealed class Choice {
@@ -20,14 +18,17 @@ internal sealed class Versions:Form {
     internal Versions(string tag){
         current=tag;
         Text=I18n.T("バージョンを選択","Choose version");
-        Font=new Font("Yu Gothic UI",10);
         StartPosition=FormStartPosition.CenterParent;
-        AutoScaleDimensions=new SizeF(96,96);AutoScaleMode=AutoScaleMode.Dpi;
         MinimizeBox=false;MaximizeBox=false;FormBorderStyle=FormBorderStyle.FixedDialog;
-        ClientSize=new Size(500,350);Padding=new Padding(14);
-        var row=new FlowLayoutPanel{Dock=DockStyle.Bottom,Height=44,FlowDirection=FlowDirection.RightToLeft,Padding=new Padding(0,6,0,0)};
-        row.Controls.AddRange(new Control[]{use,more,back});
-        Controls.AddRange(new Control[]{list,hint,row});
+        ClientSize=Box(0,0,516,356).Size;
+        list.BackColor=Surface;list.ForeColor=Ink;
+        Place(hint,20,10,476,36);
+        Place(list,20,52,476,232);
+        back=Place(new Command(this,I18n.T("前へ","Previous")),20,300,92,36);
+        more=Place(new Command(this,I18n.T("次へ","Next")),120,300,92,36);
+        use=Place(new Command(this,I18n.T("選択","Select"),Kind.Primary),380,300,116,36);
+        use.DialogResult=DialogResult.OK;
+        AcceptButton=use;
         back.Click+=(o,e)=>ShowPage(page-1);
         more.Click+=(o,e)=>ShowPage(page+1);
         list.SelectedIndexChanged+=(o,e)=>use.Enabled=list.SelectedItem!=null&&Selected!=current;

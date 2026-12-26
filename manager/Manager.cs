@@ -17,7 +17,7 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Zed Typst Manager")]
 #endif
 [assembly: AssemblyProduct("Zed Typst")]
-[assembly: AssemblyVersion("2.5.5.0")]
+[assembly: AssemblyVersion("2.5.6.0")]
 // csc.exe does not emit this attribute automatically. Let Windows negotiate TLS.
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
@@ -39,6 +39,7 @@ internal sealed class Slot {
 }
 internal sealed class Selection {
     public string installDir {get;set;}
+    public string officialPath {get;set;}
     public int schema {get;set;}
     public Slot current {get;set;}
     public Slot previous {get;set;}
@@ -132,6 +133,7 @@ internal static partial class Manager {
         var s=Feed.Read<Selection>(file);
         if(s==null||s.schema!=1)throw new InvalidDataException(I18n.T("管理ファイルが読み取れません。","Cannot read the installation records."));
         InstallDir=ProgramPath(s.installDir);
+        rememberedEditor=s.officialPath;
         if(s.current!=null)s.current.PathName();
         if(s.previous!=null)s.previous.PathName();
         if(s.usePrevious && (s.current==null||s.previous==null))throw new InvalidDataException("Invalid selection");
@@ -164,9 +166,9 @@ internal static partial class Manager {
         return Commands.Contains(cmd)||(cmd.StartsWith("select-",StringComparison.Ordinal)&&Feed.Tag.IsMatch(cmd.Substring(7)));
     }
 #if SETUP
-    internal static Process StartInstall(string path,bool here,bool repair){
+    internal static Process StartInstall(string path,bool here,bool repair,string editor){
         if(Busy())throw new IOException(I18n.T("別の更新処理が進行中です。","Another update is running."));
-        string args=repair?"--setup-repair":(here?"--install-here ":"--install ")+Quote(path);
+        string args=repair?"--setup-repair":(here?"--install-here ":"--install ")+Quote(path)+(here&&editor!=null?" "+Quote(editor):"");
         return Process.Start(new ProcessStartInfo(Application.ExecutablePath,args){UseShellExecute=false,WorkingDirectory=Root,CreateNoWindow=true});
     }
     internal static bool MissingManager(){
@@ -187,7 +189,7 @@ internal static partial class Manager {
         Process.Start(new ProcessStartInfo(file,"--manager"){UseShellExecute=false,WorkingDirectory=Root});
     }
 #endif
-    internal static Process StartWorker(string cmd){
+    internal static Process StartWorker(string cmd,string editor=null){
         if(!Allowed(cmd))throw new ArgumentException(cmd);
         if(Busy())return null;
 #if TEST
@@ -197,7 +199,7 @@ internal static partial class Manager {
         string file=Controller;
         if(current==null||Feed.Hash(file)!=current.manager)throw new IOException(Changed);
 #endif
-        return Process.Start(new ProcessStartInfo(file,"--"+cmd){UseShellExecute=false,WorkingDirectory=Root,CreateNoWindow=true});
+        return Process.Start(new ProcessStartInfo(file,"--"+cmd+(editor==null?"":" "+Quote(editor))){UseShellExecute=false,WorkingDirectory=Root,CreateNoWindow=true});
     }
     internal static void Auto(){
         try{if(Due(State()))StartWorker("auto");}
@@ -209,13 +211,13 @@ internal static partial class Manager {
         if(tabs&&state.current==null)throw new Exception(I18n.T("Zed Typst をインストールしてください。","Install Zed Typst first."));
         if(Integrated&&(!tabs||!File.Exists(InstallPath)))throw new IOException(I18n.T("まず公式 Zed に戻してください。","Restore official Zed first."));
         string file=tabs?(Integrated?InstallPath:Path.Combine(state.Active().PathName(),Feed.Editor)):Official;
+        if(!tabs&&file!=null&&file==rememberedEditor&&file!=StandardPath){CheckPaths();CheckOfficial();}
         if(!File.Exists(file))throw new FileNotFoundException(tabs?I18n.T("「その他」から再インストールしてください。","Choose Reinstall under More."):I18n.T("公式 Zed が見つかりません。","Official Zed was not found."));
         var start=new ProcessStartInfo(file){UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(file)};
         start.EnvironmentVariables.Remove("ZED_FORCE_CLI_MODE");
         start.EnvironmentVariables.Remove("ZED_TYPST_MANAGED");
         if(tabs){
             start.EnvironmentVariables["ZED_TYPST_MANAGED"]="1";
-            start.EnvironmentVariables["WEBVIEW2_USER_DATA_FOLDER"]=Path.Combine(Data,"wv");
             start.EnvironmentVariables.Remove("ZED_SERVER_URL");
             start.Arguments="--user-data-dir "+Quote(Data);
         }
@@ -532,12 +534,16 @@ internal static partial class Manager {
         Commit(s);
         Progress(Pending?RestartMessage:pause?SelectedMessage:I18n.T("最新版に戻しました。","Latest version selected."),100);
     }
-    static int Run(string cmd,string destination=null){
+    static int Run(string cmd,string destination=null,string editor=null){
         FileStream guard;
         try{guard=File.Open(Path.Combine(Root,"update.lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);}
         catch(IOException){return 20;}
         using(guard){
             var s=State();
+            if(editor!=null){
+                if(Integrated||(cmd!="install-here"&&cmd!="integrate"))throw new IOException(Changed);
+                selectedEditor=LocalEditor(editor);
+            }else if(Integrated)selectedEditor=InstallPath;
             if(Integrated&&(!File.Exists(Record)||!File.Exists(Marker)))ProtectOriginal();
             if(cmd=="protect")return 0;
             if(cmd=="tidy"){Tidy(s);return 0;}
@@ -572,7 +578,7 @@ internal static partial class Manager {
                 case "install-here":
                     if(s.current!=null||Integrated)throw new InvalidOperationException("Already installed");
                     if(!ConfirmIntegration()){Progress(I18n.T("キャンセルしました。","Cancelled."),100);break;}
-                    CheckPaths();CheckOfficial();Update(s,cmd);break;
+                    CheckAvailable();Update(s,cmd);break;
                 case "integrate":
                     if(s.current==null||Integrated)throw new InvalidOperationException("Invalid installation state");
                     if(!ConfirmIntegration()){Progress(I18n.T("キャンセルしました。","Cancelled."),100);break;}
@@ -582,7 +588,7 @@ internal static partial class Manager {
                     Progress(s.auto?I18n.T("自動更新を再開しました。","Automatic updates resumed."):I18n.T("自動更新を一時停止しました。","Automatic updates paused."));break;
                 case "official":
                     if(Official==null)throw new FileNotFoundException(I18n.T("公式 Zed が見つかりません。","Official Zed was not found."));
-                    if(Integrated)RestoreOfficial();
+                    if(Integrated){s.officialPath=InstallPath;RestoreOfficial();}
                     s.tabs=false;Save("state.json",s);Progress(I18n.T("公式 Zed に切り替えました。","Switched to official Zed."));break;
                 case "tabs":
                     if(s.current==null)throw new Exception(I18n.T("Zed Typst が未インストールです。","Zed Typst is not installed."));
@@ -696,8 +702,8 @@ internal static partial class Manager {
             if(flag=="--test-restore")return RestoreFromSetup();
 #endif
             if(worker){
-                if(args.Length>2)throw new ArgumentException("Invalid arguments");
-                return Run(flag.Substring(2),args.Length==2?args[1]:Root);
+                if(args.Length>3)throw new ArgumentException("Invalid arguments");
+                return Run(flag.Substring(2),args.Length>=2?args[1]:Root,args.Length==3?args[2]:null);
             }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
@@ -716,7 +722,7 @@ internal static partial class Manager {
                (s.previous!=null&&File.Exists(Path.Combine(s.previous.PathName(),Feed.Program)))||
                (Directory.Exists(InstallDir)&&Directory.EnumerateFiles(InstallDir,".manager-*.retired").Any())))
                 Run("consolidate");
-            if(worker)return Run(flag.Substring(2));
+            if(worker)return Run(flag.Substring(2),null,args.Length==2&&flag=="--integrate"?args[1]:null);
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             if(s.current!=null){

@@ -41,11 +41,12 @@ function Assert-SingleManager {
     }
     if(Get-ChildItem -LiteralPath $state.installDir -Filter '.manager-*.retired' -File){throw 'Manager backup leaked'}
 }
-function Invoke-Client([string]$Mode,[int]$Expected=0,[string]$Destination=""){
+function Invoke-Client([string]$Mode,[int]$Expected=0,[string]$Destination="",[string]$Editor=""){
     $sw=[Diagnostics.Stopwatch]::StartNew()
     $program=if($Mode -in 'install','install-here','setup-repair'){$setup}else{$exe}
     $arguments="--$Mode"
     if($Destination){$arguments+=' "'+$Destination+'"'}
+    if($Editor){$arguments+=' "'+$Editor+'"'}
     $process=Start-Process -FilePath $program -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
     if($process.ExitCode -ne $Expected){
         Get-Content "$env:ZTM_TEST_ROOT\manager.log" -Tail 10 -ErrorAction SilentlyContinue
@@ -121,16 +122,12 @@ if(!(Test-Path -LiteralPath "$env:ZTM_TEST_ROOT\versions\$first\runtime\tinymist
 Write-Output 'PASS installed preview tools and Tinymist'
 # Node is a test driver only. The installed preview talks to Tinymist in Rust.
 if((Get-Command node -ErrorAction SilentlyContinue) -and (node -p 'typeof WebSocket') -eq 'function'){
-    node "$PSScriptRoot\Live.cjs" "$env:ZTM_TEST_ROOT\versions\$first\runtime\tinymist.exe"
+    node "$PSScriptRoot\Live.cjs" "$env:ZTM_TEST_ROOT\versions\$first\runtime\tinymist.exe" $tool
     if($LASTEXITCODE){throw 'Live preview protocol failed'}
 }else{Write-Output 'Live protocol test needs Node with WebSocket support'}
-foreach($file in 'pdf_edit.html','pdf_edit.js','zoom.js'){
-    $installed="$env:ZTM_TEST_ROOT\versions\$first\app\preview-v2\$file"
-    if((Get-FileHash -LiteralPath $installed).Hash -ne (Get-FileHash -LiteralPath "$base\preview\$file").Hash){
-        throw "Preview asset mismatch: $file"
-    }
-}
-Write-Output 'PASS installed PDF editor and zoom assets'
+$nativeApp="$env:ZTM_TEST_ROOT\versions\$first\app"
+if(!(Test-Path "$nativeApp\pdfium.dll") -or (Test-Path "$nativeApp\pdfjs") -or (Test-Path "$nativeApp\WebView2Loader.dll")){throw 'Invalid native PDF package'}
+Write-Output 'PASS native PDF runtime'
 $keys="$env:ZTM_TEST_ROOT\data\config\keymap.json"
 function Test-PreviewKeys {
     $map=Get-Content -LiteralPath $keys -Raw|ConvertFrom-Json
@@ -196,9 +193,9 @@ Assert-SingleManager
 Invoke-Client rollback
 Assert-SingleManager
 # A missing old file must recover from the verified full download.
-$prior="$env:ZTM_TEST_ROOT\versions\$first\app\pdfjs\pdf.min.mjs"
-Rename-Item -LiteralPath $prior -NewName 'pdf.min.mjs.old'
-try{ Invoke-Client update }finally{ Rename-Item -LiteralPath "$prior.old" -NewName 'pdf.min.mjs' }
+$prior="$env:ZTM_TEST_ROOT\versions\$first\app\pdfium.dll"
+Rename-Item -LiteralPath $prior -NewName 'pdfium.dll.old'
+try{ Invoke-Client update }finally{ Rename-Item -LiteralPath "$prior.old" -NewName 'pdfium.dll' }
 if(!(Select-String -LiteralPath $log -SimpleMatch "Activated $newTag full " -Quiet)){throw 'Full package fallback failed'}
 Write-Output 'PASS full update fallback for missing local files'
 Invoke-Client rollback
@@ -285,12 +282,19 @@ Write-Output 'PASS both Manager entries and one-time migration'
 # Check the opt-in fresh install, with only a Manager link and an existing editor.
 $installed="$env:ZTM_TEST_ROOT\state.json"
 $env:ZTM_TEST_ROOT="$test\first-install"
-$fixture=(New-Item -ItemType Directory "$env:ZTM_TEST_ROOT.official\Programs\Zed").FullName+'\Zed.exe'
+$fixture=(New-Item -ItemType Directory "$test\既存のエディタ Zed").FullName+'\Zed.exe'
 Copy-Item -LiteralPath $exe -Destination $fixture
 $destination="$test\日本語のテスト 🔬 Zed"
-Invoke-Client install-here 0 $destination
+Invoke-Client install-here 1 $destination "$test\other.exe"
+$held=[IO.File]::Open($fixture,'Open','Read','Read')
+try{ Invoke-Client install-here 1 $destination $fixture }finally{ $held.Dispose() }
+if((Test-Path "$env:ZTM_TEST_ROOT\state.json") -or (Get-FileHash $fixture).Hash -ne $originalHash){
+    throw 'An in-use editor caused a partial installation'
+}
+Invoke-Client install-here 0 $destination $fixture
 $selected=Read-State
 $record="$($env:ZTM_TEST_ROOT)Recovery\integration.json"
+if((Get-Content $record -Raw|ConvertFrom-Json).executable -ne $fixture){throw 'Lost original editor path'}
 if(!(Test-Path $record) -or (Test-Path "$env:ZTM_TEST_ROOT\Zed.original.exe")){throw 'Missing independent recovery record'}
 if($selected.installDir -ne $destination -or !(Test-Path "$destination\versions\$($selected.current.directory)\app\Zed.exe") -or
     !(Test-Path "$destination\runtime\0.15.14\tinymist.exe") -or (Test-Path "$env:ZTM_TEST_ROOT\versions") -or

@@ -73,7 +73,6 @@ Copy-Item "$target\zed.exe" "$stage\app\Zed.exe"
 Copy-Item "$target\cli.exe" "$stage\app\bin\zed.exe"
 Copy-Item "$target\conpty.dll" "$stage\app"
 Copy-Item "$target\x64\OpenConsole.exe" "$stage\app\x64"
-if(Test-Path "$target\WebView2Loader.dll"){Copy-Item "$target\WebView2Loader.dll" "$stage\app"}
 Copy-Item "$src\LICENSE-APACHE","$src\LICENSE-GPL" "$stage\licenses"
 $env:ZED_STATELESS='1'
 $pr=Start-Process -FilePath "$stage\app\Zed.exe" -ArgumentList '--foreground','--dump-all-actions' -WindowStyle Hidden -RedirectStandardOutput "$build\actions.json" -PassThru

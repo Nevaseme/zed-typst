@@ -205,7 +205,6 @@ fn tools_init(cx: &mut App) {
             };
         }
         preview_action!(TogglePreviewWindow, Preview::float);
-        preview_action!(TogglePreviewRenderer, Preview::toggle_renderer);
         preview_action!(PreviewPdf, |v: &mut Preview, w, c| v.switch(
             Mode::Pdf,
             w,
@@ -222,17 +221,8 @@ fn tools_init(cx: &mut App) {
     .detach();
 }
 
-fn hwnd(win: &Window) -> Result<isize> {
-    match HasWindowHandle::window_handle(win)?.as_raw() {
-        RawWindowHandle::Win32(h) => Ok(h.hwnd.get()),
-        _ => anyhow::bail!("Expected a Windows window"),
-    }
-}
-
-// The cache belongs to this page, so navigating drops the previous decoded image.
 enum PrintedOutput {
-    Pdf(Surface),
-    Editable(Surface, smol::channel::Receiver<String>, String),
+    Pdf(PathBuf, String),
     Page(PathBuf, u32, u32),
 }
 struct PrintedPage(PathBuf);
@@ -251,9 +241,7 @@ impl Render for PrintedPage {
 
 struct Floating {
     live: Option<Entity<Live>>,
-    surface: Option<Rc<Surface>>,
     raster: Option<Entity<PrintedPage>>,
-    home: isize,
 }
 
 impl Render for Floating {
@@ -261,24 +249,10 @@ impl Render for Floating {
         if let Some(live) = &self.live {
             return v_flex().size_full().child(live.clone()).into_any_element();
         }
-        let surface = self.surface.clone();
         if let Some(page) = &self.raster {
             return v_flex().size_full().child(page.clone()).into_any_element();
         }
-        div()
-            .size_full()
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, _, _| {
-                        if let Some(s) = surface {
-                            s.place(bounds);
-                        }
-                    },
-                )
-                .size_full(),
-            )
-            .into_any_element()
+        div().size_full().into_any_element()
     }
 }
 
@@ -289,10 +263,6 @@ impl Preview {
             handle
                 .update(cx, |f, _, cx| {
                     f.raster = None;
-                    // Release a detached WebView when changing rendering engines.
-                    if let Some(view) = f.surface.take() {
-                        view.hide();
-                    }
                     cx.notify();
                 })
                 .ok();
@@ -312,46 +282,32 @@ impl Preview {
         }
         self.raster = Some(page);
     }
-    fn mount(&mut self, surface: Surface, cx: &mut Context<Self>) {
-        let surface = Rc::new(surface);
+    fn mount_live(&mut self, view: Entity<Live>, cx: &mut Context<Self>) {
         if let Some(handle) = self.floating {
-            let ok = handle
-                .update(cx, |float, win, cx| {
-                    surface.view.reparent(hwnd(win)?)?;
-                    float.surface = Some(surface.clone());
+            handle
+                .update(cx, |f, _, cx| {
+                    f.live = Some(view.clone());
                     cx.notify();
-                    anyhow::Ok(())
                 })
-                .and_then(|r| r)
-                .log_err()
-                .is_some();
-            if !ok {
-                self.floating = None;
-            }
+                .ok();
         }
-        self.surface = Some(surface);
+        self.live = Some(view);
+        cx.notify();
     }
 
-    fn float(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+    fn float(&mut self, _win: &mut Window, cx: &mut Context<Self>) {
         if self.moving {
             return;
         }
         if let Some(handle) = self.floating.take() {
             handle
-                .update(cx, |float, win, _| {
-                    if let Some(surface) = float.surface.take() {
-                        surface.hide();
-                        surface.view.reparent(float.home).log_err();
-                    }
+                .update(cx, |_, win, _| {
                     win.remove_window();
                 })
                 .ok();
             cx.notify();
             return;
         }
-        let Some(home) = hwnd(win).log_err() else {
-            return;
-        };
         self.moving = true;
         let preview = cx.weak_entity();
         let task = cx.open_window(gpui::WindowOptions::default(), move |win, cx| {
@@ -359,10 +315,6 @@ impl Preview {
             win.on_window_should_close(cx, move |_, cx| {
                 preview
                     .update(cx, |p, cx| {
-                        if let Some(surface) = p.surface.as_ref() {
-                            surface.hide();
-                            surface.view.reparent(home).log_err();
-                        }
                         p.floating = None;
                         cx.notify();
                     })
@@ -370,9 +322,7 @@ impl Preview {
                 true
             });
             cx.new(|_| Floating {
-                home,
                 live: None,
-                surface: None,
                 raster: None,
             })
         });
@@ -387,25 +337,15 @@ impl Preview {
             this.update(cx, |p, cx| {
                 p.moving = false;
                 if let Some(handle) = result.log_err() {
-                    let moved = handle
-                        .update(cx, |f, w, cx| {
+                    if handle
+                        .update(cx, |f, _, cx| {
                             f.raster = p.raster.clone();
                             f.live = p.live.clone();
                             cx.notify();
-                            if let Some(surface) = p.surface.clone() {
-                                surface.hide();
-                                surface.view.reparent(hwnd(w)?)?;
-                                f.surface = Some(surface);
-                                cx.notify();
-                            }
-                            anyhow::Ok(())
                         })
-                        .and_then(|r| r)
-                        .log_err();
-                    if moved.is_some() {
+                        .is_ok()
+                    {
                         p.floating = Some(handle);
-                    } else {
-                        handle.update(cx, |_, w, _| w.remove_window()).ok();
                     }
                 }
                 cx.notify();
@@ -455,21 +395,32 @@ impl Preview {
             );
         }
         if self.mode == Mode::Live {
-            row = row
-                .child(
-                    Button::new(
-                        "follow",
-                        if self.follow {
-                            "Follow: On"
-                        } else {
-                            "Follow: Off"
-                        },
-                    )
-                    .toggle_state(self.follow)
-                    .on_click(cx.listener(|p, _, _, cx| p.toggle(cx))),
+            row = row.child(
+                Button::new(
+                    "follow",
+                    if self.follow {
+                        "Follow: On"
+                    } else {
+                        "Follow: Off"
+                    },
                 )
+                .toggle_state(self.follow)
+                .on_click(cx.listener(|p, _, _, cx| p.toggle(cx))),
+            );
+        }
+        if self.mode != Mode::Page {
+            row = row
                 .child(Button::new("out", "−").on_click(cx.listener(|p, _, _, cx| p.zoom(-1, cx))))
                 .child(Button::new("in", "+").on_click(cx.listener(|p, _, _, cx| p.zoom(1, cx))));
+        }
+        if matches!(self.mode, Mode::Pdf | Mode::Edit | Mode::Draft) {
+            row = row.child(
+                Button::new("find", "Find").on_click(cx.listener(|v, _, _, cx| {
+                    if let Some(live) = &v.live {
+                        live.update(cx, |l, cx| l.find(cx));
+                    }
+                })),
+            );
         }
         if matches!(self.mode, Mode::Pdf | Mode::Edit) {
             row = row.child(
@@ -529,19 +480,6 @@ impl Preview {
             Button::new("refresh", "Refresh")
                 .on_click(cx.listener(|p, _, win, cx| p.restart(win, cx))),
         );
-        if self.mode == Mode::Live {
-            row = row.child(
-                Button::new(
-                    "renderer",
-                    if self.web {
-                        "Native preview"
-                    } else {
-                        "Web preview"
-                    },
-                )
-                .on_click(cx.listener(|p, _, w, cx| p.toggle_renderer(w, cx))),
-            );
-        }
         if self.features[2] || self.light.is_some() {
             row = row.child(
                 Button::new(
@@ -774,24 +712,7 @@ impl Preview {
                     file.is_absolute() && file.extension().is_some_and(|t| t == "pdf"),
                     "Invalid PDF output"
                 );
-                let url = url::Url::from_file_path(&file)
-                    .map_err(|_| anyhow::anyhow!("Invalid PDF path"))?;
-                let handle = owner
-                    .update(cx, |_, win, _| {
-                        HasWindowHandle::window_handle(win).ok().map(|h| h.as_raw())
-                    })?
-                    .context("Window closed")?;
-                if mode == Mode::Edit {
-                    let (surface, rx) = Surface::editable(handle, file, page)?;
-                    return Ok(PrintedOutput::Editable(surface, rx, stamp));
-                }
-                Surface::at_url(
-                    handle,
-                    url.to_string(),
-                    Arc::new(AtomicBool::new(false)),
-                    true,
-                )
-                .map(PrintedOutput::Pdf)
+                Ok(PrintedOutput::Pdf(file, stamp))
             });
             this.update_in(cx, |p, win, cx| {
                 p.pdf_job = None;
@@ -814,26 +735,43 @@ impl Preview {
                         p.pdf_note =
                             Some("Low RAM · save to update · Live restores Tinymist".into());
                     }
-                    Ok(PrintedOutput::Editable(surface, rx, stamp)) => {
+                    Ok(PrintedOutput::Pdf(file, stamp)) => {
                         p.failed = false;
-                        p.mount(surface, cx);
-                        p.pdf_note = None;
-                        p.listen_pdf(rx, path, root, stamp, win, cx);
-                    }
-                    Ok(PrintedOutput::Pdf(surface)) => {
-                        p.failed = false;
-                        p.mount(surface, cx);
-                        let note = if mode == Mode::Draft {
-                            "Draft · placeholders"
-                        } else {
-                            "PDF · Ctrl+F"
-                        };
-                        p.pdf_note = Some(format!("{note} · updates on save").into());
+                        let (tx, rx) = smol::channel::bounded(2);
+                        let origin = (cx.weak_entity(), owner);
+                        let view = cx.new(|cx| {
+                            Live::new(
+                                None,
+                                file,
+                                0,
+                                Arc::new(AtomicBool::new(false)),
+                                false,
+                                origin,
+                                (mode == Mode::Edit).then_some(tx),
+                                cx,
+                            )
+                        });
+                        if let Some(old) = &p.live {
+                            let pos = old.read(cx).position();
+                            view.update(cx, |v, _| v.restore(pos));
+                        }
+                        p.mount_live(view, cx);
+                        if mode == Mode::Edit {
+                            p.listen_pdf(rx, path, root, stamp, win, cx);
+                        }
+                        p.pdf_note = Some(
+                            match mode {
+                                Mode::Edit => "Click text or select a phrase to edit",
+                                Mode::Draft => "Draft · placeholders",
+                                _ => "PDF · Ctrl+F",
+                            }
+                            .into(),
+                        );
                     }
                     Err(e) => {
                         p.failed = true;
                         let msg = e.to_string();
-                        let hint = if p.surface.is_some() || p.raster.is_some() {
+                        let hint = if p.live.is_some() || p.raster.is_some() {
                             "Last preview kept"
                         } else {
                             "Preview failed"

@@ -40,7 +40,7 @@ internal static class Feed {
     const string UpdatePrefix="Zed-Typst-Update-x64-";
     // These are the only files that an update can borrow from an installed slot.
     static readonly string[] Reusable={"app/Zed.exe","app/bin/zed.exe","app/conpty.dll",
-        "app/x64/OpenConsole.exe","runtime/tinymist.exe","app/pdfjs/pdf.min.mjs","app/pdfjs/pdf.worker.min.mjs"};
+        "app/x64/OpenConsole.exe","runtime/tinymist.exe","app/pdfium.dll"};
     public const string Program="Zed-Typst-Manager.exe";
     public const string Editor=@"app\Zed.exe";
     public static readonly Regex Tag=new Regex(@"\Av([0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5})-r([1-9][0-9]{0,16})\z");

@@ -3,8 +3,7 @@ use crate::SettingsWindow;
 use gpui::{ScrollHandle, prelude::*};
 use ui::{Checkbox, ToggleState, prelude::*};
 
-const NATIVE: &str = "native-live";
-const OPTIONS: [(&str, &str, &str); 4] = [
+const OPTIONS: [(&str, &str, &str); 3] = [
     (
         "edit-pdf",
         "Edit PDF",
@@ -20,11 +19,6 @@ const OPTIONS: [(&str, &str, &str); 4] = [
         "Low RAM",
         "Pause Tinymist and display one rendered page at a time.",
     ),
-    (
-        NATIVE,
-        "Native Live preview",
-        "Use Rust and GPUI. Turn off to use WebView2 for text selection and links.",
-    ),
 ];
 
 fn path(name: &str) -> Option<std::path::PathBuf> {
@@ -34,14 +28,6 @@ fn path(name: &str) -> Option<std::path::PathBuf> {
             .join("features")
             .join(format!("{name}.off")),
     )
-}
-
-pub fn native_live(flags: &[bool; 4]) -> bool {
-    flags[3]
-}
-
-pub fn set_native_live(value: bool) -> std::io::Result<()> {
-    set_enabled(NATIVE, value)
 }
 
 fn set_enabled(name: &str, enabled: bool) -> std::io::Result<()> {
@@ -56,7 +42,7 @@ fn set_enabled(name: &str, enabled: bool) -> std::io::Result<()> {
     std::fs::write(file, b"")
 }
 
-pub fn enabled() -> [bool; 4] {
+pub fn enabled() -> [bool; 3] {
     OPTIONS.map(|(name, _, _)| !path(name).is_some_and(|p| p.is_file()))
 }
 

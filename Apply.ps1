@@ -36,7 +36,6 @@ image.workspace = true
 resvg = { version = "=0.49.0", default-features = false, features = ["raster-images"] }
 raw-window-handle = "0.6"
 typst-syntax = "=0.15.1"
-wry = { version = "=0.57.1", default-features = false }
 '@
 $manifest = Add-At $manifest "[target.'cfg(target_os = ""windows"")'.dependencies]" ($lf + $deps)
 $main = Read-Original 'crates/zed/src/main.rs'
@@ -71,7 +70,7 @@ git -C $Source apply $mathPatch
 if ($LASTEXITCODE) { throw 'Could not apply Markdown preview patch' }
 foreach ($module in @('zed','markdown')) {
     $names = if ($module -eq 'zed') {
-        'pdf_edit.rs','pdf_source.rs','live_preview.rs','live_pages.rs'
+        'pdf_edit.rs','pdf_source.rs','live_preview.rs','live_pages.rs','native_pdf.rs'
     } else {
         'markdown_math.rs','math_raster.rs','math_delimiters.rs'
     }
@@ -89,8 +88,8 @@ $link=@'
             SettingsPageItem::SubPageLink(SubPageLink {
                 title: "Zed Typst".into(),
                 r#type: Default::default(),
-                description: Some("Live preview, Edit PDF, Draft and Low RAM".into()),
-                search_aliases: &["Typst", "Live preview", "WebView2", "GPUI", "Edit PDF", "Draft", "Low RAM"],
+                description: Some("Edit PDF, Draft and Low RAM".into()),
+                search_aliases: &["Typst", "Live preview", "PDF", "GPUI", "Edit PDF", "Draft", "Low RAM"],
                 json_path: None, in_json: false, files: USER,
                 render: crate::typst_features::render,
             }),

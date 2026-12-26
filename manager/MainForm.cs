@@ -5,86 +5,89 @@ using System.Drawing;
 using System.IO;
 using System.Windows.Forms;
 
-internal sealed class MainForm:Form {
-    static readonly Color Ink=Color.FromArgb(27,39,43),Gray=Color.FromArgb(77,91,96),
-        Accent=Color.FromArgb(10,99,87),Line=Color.FromArgb(211,219,222);
+internal sealed class MainForm:ManagerWindow {
     readonly Label title,detail,status;
-    readonly Button primary,update,menu;
-    readonly CheckBox follow;
+    readonly Button primary,update,menu,settings,sample;
+    readonly AutoSwitch follow;
     readonly ProgressBar bar;
-    readonly ContextMenuStrip options;
-    readonly ToolStripMenuItem change,previous,repair,integrate,versions,features;
-    readonly LinkLabel sample,folder,log;
+    readonly ContextMenuStrip options,features;
+    readonly ToolStripMenuItem change,previous,repair,integrate,versions;
     readonly Timer timer=new Timer{Interval=600};
-    bool setting,waiting;
+    readonly Icon editor;
+    bool setting,waiting,official;
     string last;
     Process job;
 
-    Label LabelAt(int x,int y,int w,int h,float size,Color color,bool bold=false){
-        var l=new Label{Bounds=new Rectangle(x,y,w,h),ForeColor=color,TextAlign=ContentAlignment.MiddleLeft,
-            Font=new Font("Yu Gothic UI",size,bold?FontStyle.Bold:FontStyle.Regular),UseMnemonic=false,AutoEllipsis=true};
-        Controls.Add(l);return l;
+    Label LabelAt(int x,int y,int w,int h,Font font,Color color,Color bg){
+        return Place(new Label{ForeColor=color,BackColor=bg,TextAlign=ContentAlignment.MiddleLeft,
+            Font=font,UseMnemonic=false,AutoEllipsis=true},x,y,w,h);
     }
-    Button ButtonAt(string text,int x,int y,int w,int h,Action action,bool strong=false){
-        var b=new Button{Text=text,Bounds=new Rectangle(x,y,w,h),FlatStyle=FlatStyle.Flat,Cursor=Cursors.Hand,
-            ForeColor=strong?Color.White:Ink,BackColor=strong?Accent:Color.White,
-            Font=new Font("Yu Gothic UI",10.5f,strong?FontStyle.Bold:FontStyle.Regular)};
-        b.FlatAppearance.BorderColor=strong?Accent:Line;
-        b.FlatAppearance.MouseOverBackColor=strong?Color.FromArgb(6,79,70):Color.FromArgb(236,245,244);
-        b.EnabledChanged+=(o,e)=>{
-            b.BackColor=b.Enabled?(strong?Accent:Color.White):Color.FromArgb(244,246,247);
-            b.FlatAppearance.BorderColor=b.Enabled&&strong?Accent:Line;
-        };
-        b.Click+=(o,e)=>Safe(action);Controls.Add(b);return b;
+    Button ButtonAt(string text,int x,int y,int w,Action action,Kind style=Kind.Normal,string glyph=null){
+        var b=Place(new Command(this,text,style,glyph),x,y,w,36);
+        b.Click+=(o,e)=>Safe(action);
+        return b;
     }
-    LinkLabel Link(string text,int x,int y,Action click){
-        var l=new LinkLabel{Text=text,AutoSize=true,Location=new Point(x,y),LinkColor=Accent,ActiveLinkColor=Ink,
-            LinkBehavior=LinkBehavior.HoverUnderline,Font=new Font("Yu Gothic UI",10)};
-        l.LinkClicked+=(o,e)=>Safe(click);Controls.Add(l);return l;
+    protected override void OnPaint(PaintEventArgs e){
+        base.OnPaint(e);
+        var g=e.Graphics;
+        if(!official)g.DrawIcon(editor,Box(24,22,46,46));
+        else Draw(g,"\uE78B",Symbols,Box(24,22,46,46),Muted,TextFormatFlags.HorizontalCenter);
+        Round(g,Box(24,90,496,192),8,Surface,Line);
+        using(var pen=new Pen(Line)){
+            foreach(int y in new[]{160,212})g.DrawLine(pen,Px(40),Px(y),Px(504),Px(y));
+        }
+        Draw(g,"\uE895",Symbols,Box(37,111,28,28),Muted,TextFormatFlags.HorizontalCenter);
+        Draw(g,"\uE8FF",Symbols,Box(37,233,28,28),Muted,TextFormatFlags.HorizontalCenter);
     }
     void Safe(Action action){
         try{action();}catch(Exception ex){MessageBox.Show(this,ex.Message,Text,MessageBoxButtons.OK,MessageBoxIcon.Warning);}
     }
-    void Start(string cmd){job=Manager.StartWorker(cmd);last="";RefreshState();}
+    void Start(string cmd,string path=null){job=Manager.StartWorker(cmd,path);last="";RefreshState();}
     void Launch(string doc){Manager.Launch(doc);Close();}
     static void Open(string value){Process.Start(new ProcessStartInfo(value){UseShellExecute=true});}
-    bool Confirm(string text){return MessageBox.Show(this,text,Text,MessageBoxButtons.OKCancel,MessageBoxIcon.Information)==DialogResult.OK;}
+    bool Confirm(string text){return MessageBox.Show(this,text,Text,MessageBoxButtons.OKCancel,MessageBoxIcon.Information,MessageBoxDefaultButton.Button2)==DialogResult.OK;}
     ToolStripMenuItem Item(string label,Action click){
         var item=new ToolStripMenuItem(label);
         item.Click+=(o,e)=>Safe(click);options.Items.Add(item);return item;
     }
     internal MainForm(){
-        AutoScaleDimensions=new SizeF(96,96);AutoScaleMode=AutoScaleMode.Dpi;
-        StartPosition=FormStartPosition.CenterScreen;MaximizeBox=false;FormBorderStyle=FormBorderStyle.FixedSingle;
-        Font=new Font("Yu Gothic UI",10);ClientSize=new Size(480,229);BackColor=Color.White;
+        StartPosition=FormStartPosition.CenterScreen;
+        FormBorderStyle=FormBorderStyle.FixedSingle;
+        ClientSize=Box(0,0,544,352).Size;
         Text="Zed Typst Manager "+Manager.AppVersion;
-        Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-        title=LabelAt(19,14,264,31,12,Ink,true);
-        detail=LabelAt(20,44,263,25,10,Gray);
-        primary=ButtonAt("",294,22,165,40,()=>Launch(null),true);
-        follow=new CheckBox{Text=I18n.T("自動更新（6時間ごと）","Auto-update every 6 hours"),Bounds=new Rectangle(22,82,245,32),ForeColor=Ink};
-        follow.CheckedChanged+=(o,e)=>{if(!setting)Safe(()=>Start(follow.Checked?"resume":"pause"));};
-        Controls.Add(follow);
-        update=ButtonAt(I18n.T("更新を確認","Check for updates"),294,80,165,34,()=>Start("update"));
-        status=LabelAt(20,119,439,43,9.8f,Gray);
-        bar=new ProgressBar{Bounds=new Rectangle(22,163,437,6),Visible=false,MarqueeAnimationSpeed=26};
-        Controls.Add(bar);
-        Link(I18n.T("使い方","Help"),20,188,()=>Open(Feed.Page+(I18n.English?"#readme":"/blob/main/README.ja.md")));
-        sample=Link(I18n.T("サンプルを開く","Sample"),97,188,()=>Launch(Manager.Example));
-        folder=Link(I18n.T("保存先","Folder"),217,188,()=>Open(Manager.InstallDir));
-        log=Link(I18n.T("ログ","Log"),284,188,()=>{string p=Path.Combine(Manager.Root,"manager.log");Open(File.Exists(p)?p:Manager.Root);});
+        using(var stream=typeof(Manager).Assembly.GetManifestResourceStream("editor.ico"))
+            editor=new Icon(stream,Px(48),Px(48));
+        title=LabelAt(82,17,256,30,Heading,Ink,BackColor);
+        detail=LabelAt(83,48,255,21,Small,Muted,BackColor);
+        primary=ButtonAt("",348,27,172,()=>Launch(null),Kind.Primary,"\uE8A7");
+        LabelAt(75,101,245,22,Font,Ink,Surface).Text=I18n.T("更新","Updates");
+        status=LabelAt(75,123,248,32,Small,Muted,Surface);
+        status.TextAlign=ContentAlignment.TopLeft;
+        bar=Place(new ProgressBar{Visible=false,MarqueeAnimationSpeed=35},78,150,237,4);
+        update=ButtonAt(I18n.T("更新を確認","Check for updates"),330,107,172,()=>Start("update"));
+        follow=Place(new AutoSwitch(this),25,161,494,50);
+        follow.CheckedChanged+=(o,e)=>{
+            if(!setting)Safe(()=>{try{Start(follow.Checked?"resume":"pause");}catch{last=null;RefreshState();throw;}});
+        };
+        LabelAt(75,225,225,22,Font,Ink,Surface).Text=I18n.T("プレビュー","Preview");
+        LabelAt(75,247,235,20,Small,Muted,Surface).Text="F8    /    Ctrl+K → V";
+        settings=ButtonAt(I18n.T("プレビュー設定","Preview settings"),330,229,172,ShowFeatures,Kind.Normal,"\uE70D");
+        ButtonAt(I18n.T("使い方","Help"),13,296,86,()=>Open(Feed.Page+(I18n.English?"#readme":"/blob/main/README.ja.md")),Kind.Quiet,"\uE897");
+        sample=ButtonAt(I18n.T("サンプル","Sample"),101,296,100,()=>Launch(Manager.Example),Kind.Quiet,"\uE8A5");
+        ButtonAt(I18n.T("保存先","Folder"),203,296,95,()=>Open(Manager.InstallDir),Kind.Quiet,"\uE8B7");
+        ButtonAt(I18n.T("ログ","Log"),300,296,74,()=>{
+            string path=Path.Combine(Manager.Root,"manager.log");Open(File.Exists(path)?path:Manager.Root);
+        },Kind.Quiet,"\uE70B");
         options=new ContextMenuStrip{ShowImageMargin=false,Font=Font};
-        features=new ToolStripMenuItem(I18n.T("試験機能","Preview features"));
-        options.Items.Add(features);
+        features=new ContextMenuStrip{ShowImageMargin=false,ShowCheckMargin=true,Font=Font};
         Option("edit-pdf","Edit PDF");Option("draft","Draft");Option("low-ram","Low RAM");
-        Option("native-live",I18n.T("Live を Rust で描画（オフで WebView2）","Native Live preview (off for WebView2)"));
         Item(I18n.English?"日本語":"English",SwitchLanguage);
         options.Items.Add(new ToolStripSeparator());
         Item(I18n.T("エディタのショートカットを作成","Create desktop shortcut"),()=>{
             Manager.Shortcut();status.Text=I18n.T("デスクトップに「Zed Typst」を作成しました。","Created Zed Typst on the desktop.");
         });
         options.Items.Add(new ToolStripSeparator());
-        integrate=Item(I18n.T("既存の Zed に導入…","Install in existing Zed…"),()=>Start("integrate"));
+        integrate=Item(I18n.T("既存の Zed に導入…","Install in existing Zed…"),()=>{var path=Manager.PickEditor(this);if(path!=null)Start("integrate",path);});
         change=Item(I18n.T("公式 Zed に切り替え","Switch to official Zed"),()=>{
             if(Manager.Integrated&&!Confirm(I18n.T("Zed を終了してください。バックアップから公式 Zed を復元しますか？","Close Zed first. Restore the original executable from backup?")))return;
             Start(Manager.State().tabs?"official":"tabs");
@@ -98,7 +101,8 @@ internal sealed class MainForm:Form {
         });
         options.Items.Add(new ToolStripSeparator());
         Item(I18n.T("配布元を開く","View release"),()=>Open(Feed.Page+"/releases/latest"));
-        menu=ButtonAt(I18n.T("その他  ▾","More  ▾"),364,180,95,34,ShowOptions);
+        menu=ButtonAt(I18n.T("その他","More"),416,296,104,()=>options.Show(menu,new Point(menu.Width,menu.Height),ToolStripDropDownDirection.BelowLeft),Kind.Normal,"\uE70D");
+        AcceptButton=primary;
         AllowDrop=true;
         DragEnter+=(o,e)=>{if(e.Data.GetDataPresent(DataFormats.FileDrop))e.Effect=DragDropEffects.Copy;};
         DragDrop+=(o,e)=>Safe(()=>{
@@ -119,7 +123,7 @@ internal sealed class MainForm:Form {
                 RefreshState();
             }catch(IOException){}catch(Exception ex){status.Text=ex.Message;timer.Stop();}
         };
-        FormClosed+=(o,e)=>{timer.Dispose();options.Dispose();};
+        FormClosed+=(o,e)=>{timer.Dispose();options.Dispose();features.Dispose();editor.Dispose();};
 #if TEST
         Shown+=(o,e)=>{
             if(Environment.GetEnvironmentVariable("ZTM_CAPTURE")=="1")BeginInvoke(new Action(()=>{
@@ -143,19 +147,19 @@ internal sealed class MainForm:Form {
                 throw new Exception("Wrong double-click or Manager launch behavior");
             if(!menu.Visible||primary.Right>before.Width||!Text.Contains("Manager "+Manager.AppVersion))
                 throw new Exception("Install layout or Manager version");
-            string file=Path.Combine(Manager.Root,"features","native-live.off");
+            string file=Path.Combine(Manager.Root,"features","edit-pdf.off");
             ToolStripMenuItem renderer=null;
-            foreach(ToolStripMenuItem item in features.DropDownItems)
+            foreach(ToolStripMenuItem item in features.Items)
                 if((string)item.Tag==file)renderer=item;
-            if(renderer==null)throw new Exception("Missing renderer preference");
+            if(renderer==null)throw new Exception("Missing Edit PDF preference");
             bool initial=!File.Exists(file);
             renderer.Checked=initial;
             renderer.PerformClick();
             if(renderer.Checked==initial||File.Exists(file)!=initial)
-                throw new Exception("Renderer preference was not saved");
+                throw new Exception("Edit PDF preference was not saved");
             renderer.PerformClick();
             if(renderer.Checked!=initial||File.Exists(file)==initial)
-                throw new Exception("Renderer preference was not restored");
+                throw new Exception("Edit PDF preference was not restored");
             WindowState=FormWindowState.Minimized;
             Size minimized=ClientSize;
             RefreshState();
@@ -166,8 +170,8 @@ internal sealed class MainForm:Form {
                     before,minimized,ClientSize,primary.Right,menu.Bottom));
             if(!menu.Visible||!primary.Visible||!update.Visible||ClientSize.Width!=before.Width)
                 throw new Exception("Installed layout after restore");
-            if(!detail.Text.Contains(I18n.T("Zed 本体 ","Zed ")+Manager.State().Active().Version())||
-               primary.Text!=I18n.T("Zed Typst を起動","Open Zed Typst")||!title.Text.Contains(I18n.T("管理","Manage")))
+            if(Manager.State().tabs&&(!detail.Text.Contains(I18n.T("Zed 本体 ","Zed ")+Manager.State().Active().Version())||
+               primary.Text!=I18n.T("Zed Typst を起動","Open Zed Typst")||title.Text!="Zed Typst"))
                 throw new Exception("Missing editor identity");
             string managerOnly=Manager.UpdateMessage("1.0.0","1.0.0","99.1.0");
             if(managerOnly.Contains("1.0.0")||!managerOnly.Contains("Manager")||!managerOnly.Contains("99.1.0"))
@@ -186,10 +190,10 @@ internal sealed class MainForm:Form {
     void SwitchLanguage(){
         I18n.Switch();Close();
     }
-    void ShowOptions(){
-        foreach(ToolStripMenuItem item in features.DropDownItems)
+    void ShowFeatures(){
+        foreach(ToolStripMenuItem item in features.Items)
             item.Checked=!File.Exists((string)item.Tag);
-        options.Show(menu,new Point(0,menu.Height));
+        features.Show(settings,new Point(settings.Width,settings.Height),ToolStripDropDownDirection.BelowLeft);
     }
     void Option(string key,string title){
         var item=new ToolStripMenuItem(title);
@@ -200,7 +204,7 @@ internal sealed class MainForm:Form {
             if(item.Checked)File.WriteAllText(file,"");else File.Delete(file);
             item.Checked=!File.Exists(file);
         });
-        features.DropDownItems.Add(item);
+        features.Items.Add(item);
     }
     void SelectVersion(){
         using(var dialog=new Versions(Manager.State().Active().tag)){
@@ -221,15 +225,20 @@ internal sealed class MainForm:Form {
         bool changed=last!=key;
         if(changed||done){
             last=key;
-            title.Text=I18n.T("エディタの管理","Manage editor");
-            detail.Text=s.tabs?I18n.T("Zed 本体 ","Zed ")+s.Active().Version()+"  ·  r"+s.Active().Revision():I18n.T("起動先　公式 Zed","Launches official Zed");
+            official=!s.tabs;
+            title.Text=s.tabs?"Zed Typst":I18n.T("公式 Zed","Official Zed");
+            Invalidate();
+            string mode=Manager.Integrated?I18n.T("既存の Zed を置換済み","Replaces existing Zed"):
+                I18n.T("別インストール","Separate install");
+            detail.Text=s.tabs?I18n.T("Zed 本体 ","Zed ")+s.Active().Version()+"  ·  "+mode:
+                I18n.T("Zed Typst を休止中","Zed Typst is paused");
             primary.Text=s.tabs?I18n.T("Zed Typst を起動","Open Zed Typst"):I18n.T("公式 Zed を起動","Open official Zed");
             primary.Enabled=!busy;
-            integrate.Visible=File.Exists(Manager.InstallPath)&&!Manager.Integrated;
+            integrate.Visible=!Manager.Integrated;
             integrate.Enabled=versions.Enabled=!busy;
-            features.Enabled=s.tabs&&!busy;
+            settings.Enabled=features.Enabled=s.tabs&&!busy;
             menu.Enabled=!busy;
-            setting=true;follow.Checked=s.auto;setting=false;
+            setting=true;follow.Checked=s.tabs&&s.auto;setting=false;
             follow.Enabled=update.Enabled=repair.Enabled=s.tabs&&!busy;
             sample.Visible=s.tabs;
             change.Text=Manager.Integrated?I18n.T("公式 Zed に戻す","Restore official Zed"):s.tabs?I18n.T("公式 Zed に切り替え","Switch to official Zed"):I18n.T("Zed Typst に切り替え","Switch to Zed Typst");
@@ -240,13 +249,17 @@ internal sealed class MainForm:Form {
         if(changed||waiting||busy||done){
             var n=Manager.Status();
             // Don't repeat a previous session's update message on every launch.
-            string idle=Manager.Pending?Manager.RestartMessage:s.tabs?Manager.Integrated?I18n.T("既存の Zed に導入済み","Installed in the existing Zed folder"):
-                I18n.T("原稿のプレビュー　F8  /  Ctrl+K → V","Preview   F8  /  Ctrl+K → V"):I18n.T("Zed Typst の自動更新を停止中","Zed Typst updates paused");
+            string checkedPath=Path.Combine(Manager.Root,"checked");
+            string idle=!s.tabs?I18n.T("Zed Typst の更新を休止中","Zed Typst updates paused"):
+                File.Exists(checkedPath)?I18n.T("前回の確認  ","Last check  ")+File.GetLastWriteTime(checkedPath).ToString("yyyy-MM-dd  HH:mm"):
+                I18n.T("まだ確認していません","Not checked yet");
+            status.ForeColor=!busy&&n!=null&&n.error&&!Manager.Pending?Error:Muted;
             if(!busy&&Manager.Pending)status.Text=Manager.RestartMessage;
             else if(busy)status.Text=n!=null&&n.percent<100?n.text:I18n.T("確認中…","Checking…");
             else if(n!=null&&(waiting||done||n.error))status.Text=n.text;
             else status.Text=idle;
             bar.Visible=busy;
+            status.TextAlign=ContentAlignment.TopLeft;
             if(busy){
                 bool known=n!=null&&n.percent>=4&&n.percent<100;
                 bar.Style=known?ProgressBarStyle.Continuous:ProgressBarStyle.Marquee;

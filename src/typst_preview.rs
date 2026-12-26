@@ -1,7 +1,6 @@
 use std::{
     cell::Cell,
     path::PathBuf,
-    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -18,12 +17,11 @@ use gpui::{
 use language::Buffer;
 use lsp::{LanguageServer, LanguageServerName};
 use project::Project;
-use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::{Value, json};
 use ui::prelude::*;
 use util::ResultExt as _;
 use workspace::{Workspace, item::Item};
-use wry::{MemoryUsageLevel, WebViewExtWindows};
 
 #[path = "live_pages.rs"]
 mod live_pages;
@@ -38,8 +36,6 @@ actions!(
         OpenPreviewToTheSide,
         /// Toggle source cursor tracking in this workspace's Typst preview.
         TogglePreviewSync,
-        /// Switch Live between native drawing and Tinymist's web interface.
-        TogglePreviewRenderer,
         /// Start a fresh preview using the current Tinymist server.
         RefreshPreview,
         /// Move the existing preview to a separate window, or dock it.
@@ -122,7 +118,17 @@ fn integrated_slot() -> Option<PathBuf> {
     static SLOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     SLOT.get_or_init(|| {
         let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-        let expected = local.join("Programs").join("Zed").join("Zed.exe");
+        let root = local.join("ZedTypst");
+        // Keep the official profile isolated even if Manager was removed.
+        let bytes = std::fs::read(root.join("integration.json"))
+            .or_else(|_| std::fs::read(local.join("ZedTypstRecovery").join("integration.json")))
+            .ok()?;
+        let config: Value = serde_json::from_slice(&bytes).ok()?;
+        let expected = config
+            .get("executable")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| local.join("Programs").join("Zed").join("Zed.exe"));
         if !std::env::current_exe()
             .ok()?
             .as_os_str()
@@ -130,12 +136,6 @@ fn integrated_slot() -> Option<PathBuf> {
         {
             return None;
         }
-        let root = local.join("ZedTypst");
-        // Keep the official profile isolated even if Manager was removed.
-        let bytes = std::fs::read(root.join("integration.json"))
-            .or_else(|_| std::fs::read(local.join("ZedTypstRecovery").join("integration.json")))
-            .ok()?;
-        let config: Value = serde_json::from_slice(&bytes).ok()?;
         let slot = config.get("slot")?.as_str()?;
         if slot.len() != 16 || !slot.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
@@ -324,7 +324,7 @@ struct Session {
 }
 
 impl Session {
-    async fn start(&self, path: PathBuf, web: bool) -> Result<u16> {
+    async fn start(&self, path: PathBuf) -> Result<u16> {
         let result = command(
             &self.server,
             "tinymist.doStartPreview",
@@ -340,11 +340,7 @@ impl Session {
         )
         .await?
         .context("Tinymist returned no preview address")?;
-        let (primary, alternate) = if web {
-            ("staticServerPort", "dataPlanePort")
-        } else {
-            ("dataPlanePort", "staticServerPort")
-        };
+        let (primary, alternate) = ("dataPlanePort", "staticServerPort");
         let port = result[primary]
             .as_u64()
             .or_else(|| result[alternate].as_u64())
@@ -379,130 +375,6 @@ impl Session {
     }
 }
 
-// Wry borrows a live HWND only for synchronous child creation on the UI thread.
-struct Parent(RawWindowHandle);
-impl HasWindowHandle for Parent {
-    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        // SAFETY: The handle comes directly from the owning GPUI window. No
-        // suspension or thread change occurs between lookup and construction.
-        Ok(unsafe { WindowHandle::borrow_raw(self.0) })
-    }
-}
-
-fn preview_assets() -> std::io::Result<PathBuf> {
-    Ok(application_dir()?.join("preview-v2"))
-}
-
-struct Surface {
-    view: wry::WebView,
-    bounds: Cell<Option<Bounds<Pixels>>>,
-    clicked: Rc<Cell<Option<Instant>>>,
-}
-
-impl Surface {
-    fn new(handle: RawWindowHandle, port: u16, ready: Arc<AtomicBool>) -> Result<Self> {
-        Self::at_url(handle, format!("http://127.0.0.1:{port}/"), ready, false)
-    }
-
-    fn at_url(
-        handle: RawWindowHandle,
-        url: String,
-        ready: Arc<AtomicBool>,
-        pdf: bool,
-    ) -> Result<Self> {
-        let allowed = url.clone();
-        let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Missing LOCALAPPDATA")?)
-            .join("ZedTypstLive")
-            .join("WebView2");
-        std::fs::create_dir_all(&dir)?;
-        let mut context = wry::WebContext::new(Some(dir));
-        let clicked = Rc::new(Cell::new(None));
-        let click_time = clicked.clone();
-        let view = wry::WebViewBuilder::new_with_web_context(&mut context)
-            .with_visible(false)
-            .with_focused(false)
-            .with_devtools(false)
-            .with_clipboard(false)
-            .with_hotkeys_zoom(false)
-            .with_initialization_script(if pdf {
-                ""
-            } else {
-                r#"
-                document.addEventListener("pointerdown", event => {
-                    if (event.isTrusted && event.button === 0) window.ipc.postMessage("pointer");
-                }, true);
-                document.addEventListener("DOMContentLoaded", () => {
-                    const observer = new MutationObserver(check);
-                    function check() {
-                        if (document.querySelector(".typst-page canvas, .typst-page svg, .tsel")) {
-                            observer.disconnect();
-                            window.ipc.postMessage("rendered");
-                        }
-                    }
-                    observer.observe(document.body, { childList: true, subtree: true });
-                    check();
-                    setTimeout(() => observer.disconnect(), 15000);
-                }, {once: true});
-            "#
-            })
-            .with_ipc_handler(move |request| {
-                if request.body() == "rendered" {
-                    ready.store(true, Ordering::Release);
-                } else if request.body() == "pointer" {
-                    click_time.set(Some(Instant::now()));
-                }
-            })
-            .with_navigation_handler(move |target| {
-                target == allowed
-                    || target == "about:blank"
-                    || (pdf && target.split('#').next() == Some(allowed.as_str()))
-            })
-            .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
-            .with_download_started_handler(|_, _| false)
-            .with_url(url)
-            .build_as_child(&Parent(handle))?;
-        Ok(Self {
-            view,
-            clicked,
-            bounds: Cell::new(None),
-        })
-    }
-
-    fn hide(&self) {
-        if self.bounds.take().is_some() {
-            self.view.set_visible(false).log_err();
-            self.view
-                .set_memory_usage_level(MemoryUsageLevel::Low)
-                .log_err();
-        }
-    }
-
-    fn place(&self, bounds: Bounds<Pixels>) {
-        if self.bounds.get() == Some(bounds) {
-            return;
-        }
-        if bounds.size.width <= px(1.) || bounds.size.height <= px(1.) {
-            self.hide();
-            return;
-        }
-        let num = |value: Pixels| f64::from(f32::from(value));
-        let rect = wry::Rect {
-            position: wry::dpi::LogicalPosition::new(num(bounds.origin.x), num(bounds.origin.y))
-                .into(),
-            size: wry::dpi::LogicalSize::new(num(bounds.size.width), num(bounds.size.height))
-                .into(),
-        };
-        if self.view.set_bounds(rect).log_err().is_some()
-            && self.bounds.replace(Some(bounds)).is_none()
-        {
-            self.view
-                .set_memory_usage_level(MemoryUsageLevel::Normal)
-                .log_err();
-            self.view.set_visible(true).log_err();
-        }
-    }
-}
-
 struct Preview {
     focus: FocusHandle,
     root: Entity<Buffer>,
@@ -514,11 +386,9 @@ struct Preview {
     idle_task: Option<Task<()>>,
     sleeping: bool,
     more_tools: bool,
-    features: [bool; 4],
+    features: [bool; 3],
     session: Option<Session>,
-    surface: Option<Rc<Surface>>,
     live: Option<Entity<Live>>,
-    web: bool,
     generation: u64,
     status: SharedString,
     failed: bool,
@@ -560,9 +430,7 @@ impl Preview {
             more_tools: false,
             features,
             session: None,
-            surface: None,
             live: None,
-            web: !settings_ui::typst_features::native_live(&features),
             generation: 0,
             status: "".into(),
             failed: false,
@@ -584,13 +452,6 @@ impl Preview {
         cx.observe_window_activation(window, |p, window, cx| {
             if window.is_window_active() {
                 p.features = settings_ui::typst_features::enabled();
-                let web = !settings_ui::typst_features::native_live(&p.features);
-                if web != p.web {
-                    p.web = web;
-                    if p.mode == Mode::Live && !p.sleeping {
-                        p.restart(window, cx);
-                    }
-                }
                 cx.notify();
             }
         })
@@ -605,19 +466,6 @@ impl Preview {
             {
                 this.watch(&editor, window, cx);
                 this.schedule_sync(cx);
-            }
-        })
-        .detach();
-        cx.observe_in(&workspace, window, |this, ws, window, cx| {
-            if let Some(surface) = &this.surface {
-                if this.floating.is_some() {
-                    return;
-                }
-                if Self::covered(&ws, window, cx) {
-                    surface.hide();
-                } else if surface.bounds.get().is_none() {
-                    cx.notify();
-                }
             }
         })
         .detach();
@@ -658,22 +506,6 @@ impl Preview {
                         }
                         log::debug!("Live reverse jump {:?}", request.selection);
                     }
-                    if let Some(surface) = &this.surface
-                        && surface.bounds.get().is_some()
-                        && request.selection.is_some()
-                        && request.uri.as_str().ends_with(".typ")
-                        && surface
-                            .clicked
-                            .take()
-                            .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
-                    {
-                        this.sync_task = None;
-                        this.reverse_jump = Some(Instant::now());
-                        surface.view.focus_parent().log_err();
-                        if let Some(editor) = this.editor.upgrade() {
-                            window.focus(&editor.focus_handle(cx), cx);
-                        }
-                    }
                 }
                 _ => {}
             },
@@ -691,12 +523,6 @@ impl Preview {
         .detach();
         this.restart(window, cx);
         this
-    }
-
-    fn covered(ws: &Entity<Workspace>, window: &mut Window, cx: &mut App) -> bool {
-        ws.update(cx, |ws, cx| {
-            ws.zoomed_item().is_some() || ws.has_active_modal(window, cx)
-        })
     }
 
     fn watch(&mut self, editor: &Entity<Editor>, window: &mut Window, cx: &mut Context<Self>) {
@@ -719,11 +545,7 @@ impl Preview {
     fn schedule_sync(&mut self, cx: &mut Context<Self>) {
         self.sync_task = None;
         if self.mode != Mode::Live
-            || (!self.live.as_ref().is_some_and(|v| v.read(cx).visible())
-                && self
-                    .surface
-                    .as_ref()
-                    .is_none_or(|s| s.bounds.get().is_none()))
+            || !self.live.as_ref().is_some_and(|v| v.read(cx).visible())
             || self
                 .reverse_jump
                 .is_some_and(|t| t.elapsed() < Duration::from_millis(150))
@@ -776,9 +598,6 @@ impl Preview {
         self.clear_live(cx);
         // The detached window can also own the previous renderer.
         self.clear_page(cx);
-        if let Some(surface) = self.surface.take() {
-            surface.hide();
-        }
         if let Some(session) = self.session.take() {
             session.stop(cx);
         }
@@ -809,7 +628,6 @@ impl Preview {
         self.status = "Starting Tinymist…".into();
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
         self.generation = serial;
-        let web = self.web;
         let owner = Window::window_handle(window);
         cx.notify();
         // Keep this request alive even if the tab closes, so any late successful
@@ -833,39 +651,18 @@ impl Preview {
                 id: format!("zed-{}-{serial}", std::process::id()),
             };
             let ready = Arc::new(AtomicBool::new(false));
-            let result = session.start(path.clone(), web).await.and_then(|port| {
-                if !web {
-                    return Ok((port, None));
-                }
-                ensure!(this.update(cx, |this, _| this.generation == serial)?, "Preview closed");
-                // WebView2 pumps window messages. Release all GPUI borrows first.
-                let handle = owner.update(cx, |_, win, _| HasWindowHandle::window_handle(win).ok().map(|h| h.as_raw()))?.context("Window closed")?;
-                Surface::new(handle, port, ready.clone()).map(|surface| (port, Some(surface)))
-            });
+            let result = session.start(path.clone()).await;
             let installed = this
                 .update(cx, |this, cx| {
                     if serial != this.generation {
                         return false;
                     }
                     match result {
-                        Ok((port, surface)) => {
-                            this.session = Some(session.clone());
-                            if let Some(surface) = surface {
-                                this.mount(surface, cx);
-                            } else {
-                                let origin = (cx.weak_entity(), owner);
-                                let view = cx.new(|cx| Live::new(session.clone(), path, port, ready.clone(), this.follow, origin, cx));
-                                if let Some(handle) = this.floating {
-                                    handle
-                                        .update(cx, |f, _, cx| {
-                                            f.live = Some(view.clone());
-                                            cx.notify();
-                                        })
-                                        .ok();
-                                }
-                                this.live = Some(view);
-                            }
-                            cx.notify();
+                        Ok(port) => {
+                            this.session=Some(session.clone());
+                            let origin=(cx.weak_entity(),owner);
+                            let view=cx.new(|cx| Live::new(Some(session.clone()),path,port,ready.clone(),this.follow,origin,None,cx));
+                            this.mount_live(view,cx);
                             true
                         }
                         Err(error) => {
@@ -917,15 +714,6 @@ impl Preview {
         cx.notify();
     }
 
-    fn toggle_renderer(&mut self, win: &mut Window, cx: &mut Context<Self>) {
-        if self.mode == Mode::Live {
-            self.web = !self.web;
-            self.pdf_note = settings_ui::typst_features::set_native_live(!self.web)
-                .err()
-                .map(|e| format!("Preview changed, but could not save the preference: {e}").into());
-            self.restart(win, cx);
-        }
-    }
     fn clear_live(&mut self, cx: &mut App) {
         if self.live.take().is_some()
             && let Some(handle) = self.floating
@@ -942,17 +730,6 @@ impl Preview {
         if let Some(view) = &self.live {
             view.update(cx, |v, cx| v.zoom(1.2f32.powi(direction), None, cx));
             return;
-        }
-        if let Some(surface) = &self.surface {
-            static ZOOM: std::sync::OnceLock<std::io::Result<String>> = std::sync::OnceLock::new();
-            let zoom =
-                ZOOM.get_or_init(|| std::fs::read_to_string(preview_assets()?.join("zoom.js")));
-            let Ok(source) = zoom else {
-                log::error!("Could not load preview-v2/zoom.js");
-                return;
-            };
-            let script = format!("{source}({direction})");
-            surface.view.evaluate_script(&script).log_err();
         }
     }
 }
@@ -984,9 +761,6 @@ impl Item for Preview {
             view.update(cx, |v, _| v.hide());
         }
         self.sync_task = None;
-        if let Some(surface) = &self.surface {
-            surface.hide()
-        }
         // Preserve manually scrolled previews, detached windows and PDF edits.
         // Reclaim only a genuinely hidden Live tab after a grace period.
         if self.mode == Mode::Live && self.follow && !self.sleeping {
@@ -998,8 +772,7 @@ impl Item for Preview {
                     if p.mode == Mode::Live
                         && p.follow
                         && p.floating.is_none()
-                        && (p.live.as_ref().is_some_and(|v| !v.read(cx).visible())
-                            || p.surface.as_ref().is_some_and(|s| s.bounds.get().is_none()))
+                        && p.live.as_ref().is_some_and(|v| !v.read(cx).visible())
                     {
                         p.generation = 0;
                         p.sleeping = true;
@@ -1038,24 +811,7 @@ impl Render for Preview {
         if let Some(page) = &self.raster {
             return body.child(page.clone());
         }
-        if let Some(surface) = self.surface.clone() {
-            if self
-                .workspace
-                .upgrade()
-                .is_some_and(|ws| Self::covered(&ws, window, cx))
-            {
-                surface.hide();
-            } else {
-                body = body.child(
-                    canvas(|_, _, _| (), move |bounds, _, _, _| surface.place(bounds))
-                        .flex_1()
-                        .w_full(),
-                );
-            }
-        } else {
-            body = body.child(div().p_3().child(self.status.clone()));
-        }
-        body
+        body.child(div().p_3().child(self.status.clone()))
     }
 }
 

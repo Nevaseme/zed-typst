@@ -7,12 +7,15 @@ use gpui::{MouseButton, Point, RenderImage, point, size};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, Weak};
 
+include!("native_pdf.rs");
+
 type Strips = Vec<pages::Strip<Arc<RenderImage>>>;
 type Rendered = (
     usize,
     u64,
     Option<(pages::PageSize, Strips)>,
     Option<Arc<pages::Scene>>,
+    Option<Paper>,
 );
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -25,7 +28,7 @@ struct Target {
 struct RenderJob {
     target: Target,
     path: PathBuf,
-    server: Weak<LanguageServer>,
+    server: Option<Weak<LanguageServer>>,
     previous: Option<(u64, Option<Arc<pages::Scene>>, Strips)>,
 }
 
@@ -45,6 +48,9 @@ impl RenderJob {
             server,
             path,
         } = self;
+        let Some(server) = server else {
+            return saved_page(path, index, width).await;
+        };
         let server = server.upgrade().context("Tinymist stopped")?;
         let mut value = command(
             &server,
@@ -62,7 +68,7 @@ impl RenderJob {
             .context("Missing page count")? as usize;
         ensure!(total <= MAX_PAGES, "Too many pages");
         if index >= total {
-            return anyhow::Ok((total, 0, None, None));
+            return anyhow::Ok((total, 0, None, None, None));
         }
         let item = &mut value["items"][0];
         ensure!(
@@ -77,7 +83,7 @@ impl RenderJob {
         data.hash(&mut hasher);
         let hash = hasher.finish();
         if previous.as_ref().is_some_and(|p| p.0 == hash) {
-            return Ok((total, hash, None, previous.and_then(|p| p.1)));
+            return Ok((total, hash, None, previous.and_then(|p| p.1), None));
         }
         let prior = previous.as_ref().and_then(|(_, scene, _)| scene.as_deref());
         let raster_start = Instant::now();
@@ -107,7 +113,7 @@ impl RenderJob {
         );
         // Different SVG can still produce identical pixels.
         let frame = (fresh != 0).then_some((bitmap.size, image));
-        Ok((total, hash, frame, bitmap.scene.map(Arc::from)))
+        Ok((total, hash, frame, bitmap.scene.map(Arc::from), None))
     }
 }
 
@@ -124,6 +130,7 @@ struct Page {
     scene: Option<Arc<pages::Scene>>,
     image: Strips,
     painted: Cell<bool>,
+    paper: Option<Paper>,
 }
 
 impl Page {
@@ -149,11 +156,11 @@ pub(super) struct Live {
     pages: BTreeMap<usize, Page>,
     revision: u64,
     rendering: Option<Task<()>>,
-    _socket: Task<()>,
+    _socket: Option<Task<()>>,
     idle_page: Arc<Mutex<Option<RenderJob>>>,
     clicked: Option<Instant>,
     sender: smol::channel::Sender<String>,
-    session: Session,
+    session: Option<Session>,
     source: PathBuf,
     visible: bool,
     ready: Arc<AtomicBool>,
@@ -161,6 +168,8 @@ pub(super) struct Live {
     pending: Option<(usize, f32, f32)>,
     failure: Option<SharedString>,
     drag: Option<(f32, f32)>,
+    reading: Reading,
+    restore_position: Option<(usize, f32)>,
 }
 
 async fn connect(port: u16) -> Result<async_tungstenite::WebSocketStream<smol::net::TcpStream>> {
@@ -243,38 +252,41 @@ async fn watch(
 
 impl Live {
     pub(super) fn new(
-        session: Session,
+        session: Option<Session>,
         source: PathBuf,
         port: u16,
         ready: Arc<AtomicBool>,
         follow: bool,
         origin: (WeakEntity<Preview>, gpui::AnyWindowHandle),
+        edit: Option<smol::channel::Sender<String>>,
         cx: &mut Context<Self>,
     ) -> Self {
         let (sender, receiver) = smol::channel::bounded::<String>(8);
         let (updates, events) = smol::channel::bounded(4);
         let idle_page = Arc::new(Mutex::new(None));
-        let worker = cx.background_spawn(watch(
-            port,
-            receiver,
-            updates,
-            idle_page.clone(),
-            cx.background_executor().clone(),
-        ));
-        let task = cx.spawn(async move |this, cx| {
-            let _worker = worker;
-            while let Ok(update) = events.recv().await {
-                if this
-                    .update(cx, |view, cx| view.receive(update, cx))
-                    .is_err()
-                {
-                    return;
+        let task = session.as_ref().map(|_| {
+            let worker = cx.background_spawn(watch(
+                port,
+                receiver,
+                updates,
+                idle_page.clone(),
+                cx.background_executor().clone(),
+            ));
+            cx.spawn(async move |this, cx| {
+                let _worker = worker;
+                while let Ok(update) = events.recv().await {
+                    if this
+                        .update(cx, |view, cx| view.receive(update, cx))
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
-            }
-            this.update(cx, |view, cx| {
-                view.error("Tinymist disconnected. Refresh the preview.", cx);
+                this.update(cx, |view, cx| {
+                    view.error("Tinymist disconnected. Refresh the preview.", cx);
+                })
+                .ok();
             })
-            .ok();
         });
         cx.on_release(|v, cx| {
             for (_, p) in std::mem::take(&mut v.pages) {
@@ -289,7 +301,7 @@ impl Live {
             scale: 1.,
             layout: Layout::new(),
             pages: BTreeMap::new(),
-            revision: 0,
+            revision: u64::from(session.is_none()),
             rendering: None,
             _socket: task,
             idle_page,
@@ -303,6 +315,8 @@ impl Live {
             pending: None,
             failure: None,
             drag: None,
+            restore_position: None,
+            reading: Reading::new(edit, cx),
         }
     }
     pub(super) fn visible(&self) -> bool {
@@ -420,7 +434,7 @@ impl Live {
             });
         Some(RenderJob {
             target,
-            server: Arc::downgrade(&self.session.server),
+            server: self.session.as_ref().map(|s| Arc::downgrade(&s.server)),
             path: self.source.clone(),
             previous,
         })
@@ -433,7 +447,7 @@ impl Live {
     }
 
     fn prepare_edit(&mut self) {
-        if self.failure.is_none() && !self.pages.is_empty() {
+        if self.session.is_some() && self.failure.is_none() && !self.pages.is_empty() {
             // Only share the most visible page's existing Arc handles. No
             // image copies, new processes or background polling while idle.
             let job = self.job(true);
@@ -462,6 +476,10 @@ impl Live {
             Update::Unchanged => None,
             Update::Changed(pending) => pending,
         };
+        self.reading.invalidate();
+        for p in self.pages.values_mut() {
+            p.paper = None;
+        }
         self.revision += 1;
         if self.failure.take().is_some() {
             cx.notify();
@@ -497,10 +515,14 @@ impl Live {
                     };
                     job.start(cx.background_executor())
                 };
-                let Target { index, width, revision } = work.target;
+                let Target {
+                    index,
+                    width,
+                    revision,
+                } = work.target;
                 let start = work.start;
                 log::trace!("Live export rev={revision} queued={queued}");
-                let (total, hash, image, scene) = match work.task.await {
+                let (total, hash, image, scene, paper) = match work.task.await {
                     Ok(data) => {
                         failures = 0;
                         data
@@ -509,10 +531,22 @@ impl Live {
                         failures += 1;
                         log::debug!("Live page export: {e}");
                         if failures >= 3 {
-                            this.update(cx, |v, cx| v.error("Waiting for a valid document. Tools → Web preview is also available.", cx)).ok();
+                            this.update(cx, |v, cx| {
+                                v.error(
+                                    if v.session.is_some() {
+                                        "Waiting for a valid document."
+                                    } else {
+                                        "Cannot load this PDF page. Refresh the preview."
+                                    },
+                                    cx,
+                                )
+                            })
+                            .ok();
                             break;
                         }
-                        cx.background_executor().timer(Duration::from_millis(150 * failures)).await;
+                        cx.background_executor()
+                            .timer(Duration::from_millis(150 * failures))
+                            .await;
                         continue;
                     }
                 };
@@ -546,11 +580,19 @@ impl Live {
                                     scene,
                                     image,
                                     painted: Cell::new(false),
+                                    paper,
                                 },
                             ) {
-                                old.release(v.pages.get(&index),cx);
+                                old.release(v.pages.get(&index), cx);
                             }
-                            log::trace!("Live rendered page {}/{} width={} rev={} in {:.1}ms", index + 1, total, width, revision, start.elapsed().as_secs_f64() * 1000.);
+                            log::trace!(
+                                "Live rendered page {}/{} width={} rev={} in {:.1}ms",
+                                index + 1,
+                                total,
+                                width,
+                                revision,
+                                start.elapsed().as_secs_f64() * 1000.
+                            );
                             v.request_paint(cx);
                         } else if let Some(page) = v.pages.get_mut(&index) {
                             page.revision = revision;
@@ -559,6 +601,12 @@ impl Live {
                         }
                         if count_changed {
                             cx.notify();
+                        }
+                        if let Some((p, ratio)) = v.restore_position.take() {
+                            let p = p.min(total.saturating_sub(1));
+                            v.layout.y = v.layout.top(p)
+                                + ratio * v.layout.width() * v.layout.size(p).h
+                                    / v.layout.size(p).w;
                         }
                         v.layout.clamp();
                         v.evict(cx);
@@ -580,7 +628,8 @@ impl Live {
             this.update(cx, |v, _| {
                 v.rendering = None;
                 v.prepare_edit();
-            }).ok();
+            })
+            .ok();
         }));
     }
     fn evict(&mut self, cx: &mut Context<Self>) {
@@ -666,7 +715,7 @@ impl Live {
         let len = (h * h / (h + max)).max(22.).min(h);
         ((h - len) * self.layout.y / max.max(1.), len)
     }
-    fn press(&mut self, e: &gpui::MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn press(&mut self, e: &gpui::MouseDownEvent, win: &mut Window, cx: &mut Context<Self>) {
         let (x, y) = self.pos(e.position);
         if x >= self.layout.width - 10. && self.layout.max_y() > 0. {
             let (top, len) = self.thumb();
@@ -683,10 +732,21 @@ impl Live {
                 .get(&index)
                 .is_some_and(|p| p.revision == self.revision)
         {
+            self.reading.anchor = Some((index, x, y));
+            self.reading.selection = None;
+            self.reading.want_copy = false;
+            if self.session.is_none() || e.modifiers.control {
+                win.focus(&self.reading.focus, cx);
+            }
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+    fn jump_source(&mut self, index: usize, x: f32, y: f32, cx: &mut Context<Self>) {
+        {
             let pos = json!({"page_no":index+1,"x":x,"y":y});
             // Zed opens window/showDocument in the active pane. Finish the mouse
             // dispatch and restore the source pane before asking for the jump.
-            cx.stop_propagation();
             let (preview, owner) = self.origin.clone();
             let view = cx.weak_entity();
             cx.defer(move |cx| {
@@ -760,6 +820,7 @@ impl Live {
                         ok = false;
                     }
                 }
+                self.highlight(win, rect.index, origin, f32::from(area.size.width), p);
                 if ok {
                     self.ready.store(true, Ordering::Release);
                     if !p.painted.replace(true) {
@@ -810,12 +871,17 @@ impl Render for Live {
             .w_full()
             .min_h_0()
             .overflow_hidden()
+            .track_focus(&self.reading.focus)
+            .on_key_down(cx.listener(Self::key))
             .on_scroll(cx.listener(Self::wheel))
             .on_pinch(cx.listener(|v, e: &gpui::PinchEvent, _, cx| {
                 v.zoom(1. + e.delta, Some(v.pos(e.position)), cx)
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
-            .on_mouse_move(cx.listener(|v, e: &gpui::MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|v, e: &gpui::MouseMoveEvent, win, cx| {
+                if e.pressed_button == Some(MouseButton::Left) && v.reading.anchor.is_some() {
+                    v.interact(e.position, false, false, win, cx);
+                }
                 if let Some((start, y)) = v.drag {
                     if e.pressed_button != Some(MouseButton::Left) {
                         v.drag = None;
@@ -828,8 +894,20 @@ impl Render for Live {
                     v.scrolled(cx);
                 }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| v.drag = None))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|v, _, _, _| v.drag = None))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|v, e: &gpui::MouseUpEvent, win, cx| {
+                    v.drag = None;
+                    v.interact(e.position, true, e.modifiers.control, win, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|v, _, _, _| {
+                    v.drag = None;
+                    v.reading.anchor = None;
+                }),
+            )
             .child(
                 canvas(
                     |_, _, _| (),
@@ -864,6 +942,6 @@ impl Render for Live {
                     .child(message.clone()),
             );
         }
-        container
+        self.with_controls(container, window, cx)
     }
 }

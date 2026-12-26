@@ -84,13 +84,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PREVIOUS_TAG: ${{ needs.authorize.outputs.release }}
         run: python builder/core.py restore $env:PREVIOUS_TAG
-      - name: Check preview assets
-        shell: pwsh
-        run: |
-          node --check preview/zoom.js
-          if ($LASTEXITCODE) { throw 'Invalid zoom script' }
-          Get-Content -Raw -Encoding utf8 preview/pdf_edit.js | node --input-type=module --check
-          if ($LASTEXITCODE) { throw 'Invalid PDF script' }
       - id: package
         shell: pwsh
         env:
@@ -167,15 +160,15 @@ jobs:
           cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
           **[Download Zed-Typst-Setup.exe](https://github.com/Nevaseme/zed-typst/releases/latest/download/Zed-Typst-Setup.exe)**
 
-          Choose the installation folder and click Install. You can delete Setup when the installation finishes. Press F8 in the editor to preview a document. For an existing Zed installation, see the [setup and restore instructions](https://github.com/Nevaseme/zed-typst#readme).
+          Choose **Install as a separate editor** to keep your current Zed, or **Replace existing Zed** to use its shortcuts. Manager can restore the original. Press F8 to preview a document. [Setup and restore instructions](https://github.com/Nevaseme/zed-typst#readme)
 
-          Windows x64 · Unsigned · GPL-3.0-or-later and bundled third-party licenses. Corresponding sources are in the two source archives and this tag.
+          Windows x64 · GPL-3.0-or-later and bundled third-party licenses. Corresponding sources are in the two source archives and this tag.
 
           **[Zed-Typst-Setup.exe をダウンロード](https://github.com/Nevaseme/zed-typst/releases/latest/download/Zed-Typst-Setup.exe)**
 
-          「日本語」を選び、インストール先を指定します。導入後は Setup を削除できます。原稿で F8 を押すとプレビューが開きます。
+          「日本語」を押し、今の Zed を残す場合は「別のエディタとして追加する」、今と同じショートカットで使う場合は「今の Zed を置き換える」を選びます。元の Zed は Manager から復元できます。原稿で F8 を押すとプレビューが開きます。
 
-          [使い方](https://github.com/Nevaseme/zed-typst/blob/main/README.ja.md) · Windows x64 · コード署名なし
+          [使い方](https://github.com/Nevaseme/zed-typst/blob/main/README.ja.md) · Windows x64
 
           対応ソースは editor-sources.zip、dependency-sources.zip とこのタグのソースに収録しています。GPL-3.0-or-later および同梱の第三者ライセンスが適用されます。
           NOTES

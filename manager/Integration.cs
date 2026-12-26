@@ -8,21 +8,50 @@ using System.Windows.Forms;
 internal sealed class Integration {
     public string slot {get;set;}
     public string installDir {get;set;}
+    public string executable {get;set;}
     public string original {get;set;}
     public string installed {get;set;}
     public string prior {get;set;}
 }
 
 internal static partial class Manager {
-    // Restrict replacement to a per-user standard install. No elevated worker
-    // or user-provided destination. TEST builds never consult the live path.
-    internal static string InstallPath {
+    internal static string StandardPath {
         get {
 #if TEST
             return Path.Combine(Root+".official",@"Programs\Zed\Zed.exe");
 #else
             return Path.Combine(local,@"Programs\Zed\Zed.exe");
 #endif
+        }
+    }
+    static string selectedEditor,rememberedEditor;
+    static string LocalEditor(string file){
+        var full=ProgramPath(file);
+#if TEST
+        if(!full.StartsWith(Path.GetDirectoryName(Root)+"\\",StringComparison.OrdinalIgnoreCase))throw new IOException(Changed);
+#endif
+        if(!String.Equals(Path.GetFileName(full),"Zed.exe",StringComparison.OrdinalIgnoreCase)
+            ||new DriveInfo(Path.GetPathRoot(full)).DriveType!=DriveType.Fixed
+            ||full.StartsWith(Root+"\\",StringComparison.OrdinalIgnoreCase)
+            ||full.StartsWith(Recovery+"\\",StringComparison.OrdinalIgnoreCase))
+            throw new IOException(I18n.T("公式 Zed の Zed.exe を選択してください。","Select the installed Zed.exe on a local drive."));
+        return full;
+    }
+    internal static string InstallPath {
+        get{
+            if(selectedEditor!=null)return selectedEditor;
+            if(Integrated){
+                var recorded=ReadIntegration().executable;
+                return String.IsNullOrEmpty(recorded)?StandardPath:LocalEditor(recorded);
+            }
+            return !String.IsNullOrEmpty(rememberedEditor)&&File.Exists(rememberedEditor)?LocalEditor(rememberedEditor):StandardPath;
+        }
+    }
+    internal static string PickEditor(IWin32Window owner){
+        using(var dialog=new OpenFileDialog{Title=I18n.T("公式 Zed の本体を選択","Select the installed Zed editor"),
+            Filter="Zed (Zed.exe)|Zed.exe",FileName="Zed.exe",CheckFileExists=true,RestoreDirectory=true}){
+            if(File.Exists(InstallPath))dialog.InitialDirectory=Path.GetDirectoryName(InstallPath);
+            return dialog.ShowDialog(owner)==DialogResult.OK?LocalEditor(dialog.FileName):null;
         }
     }
     // Keep the original and a minimal restore record outside both the
@@ -64,12 +93,15 @@ internal static partial class Manager {
         return true;
 #else
         return MessageBox.Show(InstallPath+"\n\n"+I18n.T(
-            "Zed を終了してください。署名付きの本体をバックアップし、署名のない Zed Typst に置き換えます。設定は別に保存します。Manager の「公式 Zed に戻す」で復元できます。続けますか？",
-            "Close Zed first. Manager will back up the signed executable and replace it with unsigned Zed Typst. Settings stay separate. Use Restore official Zed to undo this change. Continue?"),
+            "Zed を終了してください。元の本体をバックアップし、Zed Typst に置き換えます。設定は別に保存します。Manager の「公式 Zed に戻す」で復元できます。続けますか？",
+            "Close Zed first. Manager will back up the original editor and replace it with Zed Typst. Settings stay separate. Use Restore official Zed to undo this change. Continue?"),
             "Zed Typst Manager",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)==DialogResult.Yes;
 #endif
     }
     static void CheckPaths(){
+        for(var dir=new FileInfo(InstallPath).Directory;dir!=null;dir=dir.Parent){
+            if(dir.Exists&&(dir.Attributes&FileAttributes.ReparsePoint)!=0)throw new IOException(Changed);
+        }
         foreach(string path in new[]{Root,Path.GetDirectoryName(InstallPath),
             Path.GetDirectoryName(Path.GetDirectoryName(InstallPath)),InstallPath,Recovery,Backup,Record,LegacyBackup,Marker}){
             if((Directory.Exists(path)||File.Exists(path))&&(File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)
@@ -81,17 +113,19 @@ internal static partial class Manager {
         var info=FileVersionInfo.GetVersionInfo(InstallPath);
         if(info.ProductName!="Zed"||info.CompanyName!="Zed Industries, Inc.")throw new IOException(Changed);
         // Ask Windows to check both Authenticode validity and the publisher.
-        const string command="$s=Get-AuthenticodeSignature -LiteralPath ([IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'),'Programs','Zed','Zed.exe'));"+
+        const string command="$s=Get-AuthenticodeSignature -LiteralPath $env:ZTM_OFFICIAL_PATH;"+
             "if($s.Status -ne 'Valid' -or $s.SignerCertificate.GetNameInfo('SimpleName',$false) -ne 'Zed Industries Inc'){exit 1};exit 0";
         var ps=Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe");
-        using(var p=Process.Start(new ProcessStartInfo(ps,"-NoLogo -NoProfile -NonInteractive -Command \""+command+"\""){
-            UseShellExecute=false,CreateNoWindow=true})){
+        var start=new ProcessStartInfo(ps,"-NoLogo -NoProfile -NonInteractive -Command \""+command+"\""){
+            UseShellExecute=false,CreateNoWindow=true};
+        start.EnvironmentVariables["ZTM_OFFICIAL_PATH"]=InstallPath;
+        using(var p=Process.Start(start)){
             if(!p.WaitForExit(45000)||p.ExitCode!=0)
                 throw new IOException(I18n.T("公式 Zed の署名を確認できません。","Cannot verify the official Zed signature."));
         }
 #endif
     }
-    static Version IntegrationMinimum {get{return InstallDir==Root?new Version(2,3,0,0):new Version(2,4,0,0);}}
+    static Version IntegrationMinimum {get{return !String.Equals(InstallPath,StandardPath,StringComparison.OrdinalIgnoreCase)?new Version(2,5,6,0):InstallDir==Root?new Version(2,3,0,0):new Version(2,4,0,0);}}
     static string SeparateOnly {get{return I18n.T("この版は別インストール専用です。公式 Zed に戻してから選択してください。","This version requires a separate install. Restore official Zed before selecting it.");}}
     static string EditorFile(Slot slot){
         var dir=slot.PathName();
@@ -110,6 +144,14 @@ internal static partial class Manager {
         catch(IOException){return true;}
         catch(UnauthorizedAccessException){return true;}
     }
+    // Check the destination before downloading. Swap checks again just before replacing.
+    static void CheckAvailable(){
+        if(!File.Exists(InstallPath))throw new FileNotFoundException(InstallPath);
+        CheckPaths();
+        CheckOfficial();
+        if(InUse())throw new IOException(I18n.T("Zed を終了し、選択した場所に書き込めることを確認してください。",
+            "Close Zed and check that you can write to the selected location."));
+    }
     static void Swap(string source,string expected,string next){
         CheckPaths();
         string tmp=InstallPath+"."+Guid.NewGuid().ToString("N")+".new";
@@ -122,20 +164,22 @@ internal static partial class Manager {
         }finally{if(File.Exists(tmp))File.Delete(tmp);}
     }
     static void InstallInPlace(Selection s){
+        selectedEditor=InstallPath;
         CheckPaths();
         string file=EditorFile(s.Active());
         if(!File.Exists(InstallPath))throw new FileNotFoundException(InstallPath);
+        if(InstallPath.StartsWith(InstallDir+"\\",StringComparison.OrdinalIgnoreCase))throw new IOException(Changed);
         string original=Feed.Hash(InstallPath);
         CheckOfficial();
         if(InUse())throw new IOException(I18n.T("Zed を終了してから再試行してください。","Close Zed and try again."));
         Directory.CreateDirectory(Recovery);
         CopyMissing(InstallPath,Backup);
         if(Feed.Hash(Backup)!=original)throw new IOException(Changed);
-        var meta=new Integration{slot=s.Active().directory,original=original,installed=Feed.Hash(file)};
+        var meta=new Integration{executable=InstallPath,slot=s.Active().directory,original=original,installed=Feed.Hash(file)};
         RecordIntegration(meta);
         try{
             Swap(file,original,meta.installed);
-            s.tabs=true;Save("state.json",s);
+            s.officialPath=InstallPath;s.tabs=true;Save("state.json",s);
         }catch{
             if(File.Exists(InstallPath)&&Feed.Hash(InstallPath)==original){
                 File.Delete(Marker);File.Delete(Record);
@@ -145,6 +189,7 @@ internal static partial class Manager {
         }
     }
     static void RestoreOfficial(){
+        selectedEditor=InstallPath;
         CheckPaths();
         var meta=ReadIntegration();
         string now=Feed.Hash(InstallPath);
@@ -185,7 +230,7 @@ internal static partial class Manager {
             }
             ValidateSlot(s.Active());
             string file=EditorFile(s.Active());
-            var next=new Integration{slot=s.Active().directory,original=meta.original,installed=Feed.Hash(file),prior=now};
+            var next=new Integration{executable=InstallPath,slot=s.Active().directory,original=meta.original,installed=Feed.Hash(file),prior=now};
             RecordIntegration(next);
             try{if(next.installed!=now)Swap(file,now,next.installed);}
             catch{
