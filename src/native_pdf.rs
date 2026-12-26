@@ -2,7 +2,7 @@
 // A page uses PDF points in the same top-left coordinate system as Live.
 // The helper returns a length-prefixed text map and, only for saved pages,
 // a BGRA bitmap. No DLL is loaded into Zed or the Manager.
-type Glyph = (u32, f32, f32, f32, f32);
+use super::pdf_source::Glyph;
 type Destination = (f32, f32, f32, f32, String);
 struct Paper {
     text: Vec<Glyph>,
@@ -38,6 +38,9 @@ async fn pdf_worker(
             .write_all(&(bytes.len() as u32).to_le_bytes())
             .await?;
         stream.write_all(&bytes).await?;
+        // On Windows child stdin buffers writes on a background thread.
+        // Dropping it before flush can lose the length or the payload.
+        stream.flush().await?;
     }
     let out = child.output().await?;
     ensure!(
@@ -158,30 +161,6 @@ impl Paper {
             r += 1;
         }
         (l, r)
-    }
-    fn equation(&self, i: usize, width: f32) -> Option<u32> {
-        let g = self.text[i];
-        let mut digits = String::new();
-        for a in self
-            .text
-            .iter()
-            .filter(|a| a.1 > width * 0.7 && ((a.2 + a.4) - (g.2 + g.4)).abs() < 20.)
-        {
-            if let Some(c) = char::from_u32(a.0)
-                && !c.is_whitespace()
-            {
-                digits.push(c);
-            }
-        }
-        let body = digits.strip_suffix([')', '）'])?;
-        let number = body.rsplit_once(['(', '（'])?.1.parse().ok()?;
-        let left = self
-            .text
-            .iter()
-            .filter(|a| a.0 > 32 && ((a.2 + a.4) - (g.2 + g.4)).abs() < 17.)
-            .map(|a| a.1)
-            .fold(width, f32::min);
-        (left > width * 0.19 && left < width * 0.65).then_some(number)
     }
 }
 
@@ -406,15 +385,21 @@ impl Live {
         } else {
             (start.min(last), start.max(last) + 1)
         };
+        let editing = end && self.reading.edit.is_some() && self.reading.pending.is_none();
+        if editing && self.reading.find.is_some() {
+            // Search and correction share a field and Enter handler. Cancel
+            // the outstanding search before creating a correction.
+            self.reading.dismiss();
+        }
         self.reading.selection = Some((i, a, b));
-        if end && self.reading.edit.is_some() && self.reading.pending.is_none() {
+        if editing {
             if a < l || b > r {
                 self.reading.message = Some("Select text on a single line.".into());
                 cx.notify();
                 return;
             }
             let equation = click
-                .then(|| map.equation(start, self.layout.size(i).w))
+                .then(|| pdf_source::equation_number(&map.text, start, self.layout.size(i).w))
                 .flatten();
             let mut old = map.string(a, b).trim().to_owned();
             let line = (!click).then(|| map.string(l, r).trim().to_owned());
@@ -527,7 +512,7 @@ impl Live {
     }
 
     pub(super) fn find(&mut self, cx: &mut Context<Self>) {
-        if self.session.is_some() || self.reading.saving {
+        if self.session.is_some() || self.reading.saving || self.reading.pending.is_some() {
             return;
         }
         self.reading.dismiss();
@@ -569,6 +554,9 @@ impl Live {
                 return;
             }
             if value == find.query {
+                if self.reading.loading.is_some() {
+                    return;
+                }
                 self.next_hit(back, cx);
                 return;
             }

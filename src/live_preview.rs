@@ -726,7 +726,8 @@ impl Live {
             self.drag = Some((y, self.layout.y));
             return;
         }
-        if let Some((index, x, y)) = self.layout.hit(x, y)
+        if self.reading.pending.is_none()
+            && let Some((index, x, y)) = self.layout.hit(x, y)
             && self
                 .pages
                 .get(&index)

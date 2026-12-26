@@ -100,12 +100,14 @@ pub(super) fn locate_with_line(
         "本文を1行選んでください。"
     );
     let files: Vec<_> = files.into_iter().collect();
-    // A drag selection may occur in several places. Narrow it down only if
-    // the rendered line is unique and the selection is unique inside it.
-    let line = line
-        .filter(|s| s.len() <= 4096 && !s.trim().is_empty() && !s.chars().any(char::is_control));
+    // A generated PDF fragment can match unrelated literal text elsewhere.
+    // Never discard the rendered line supplied with a drag selection.
     let mut context = None;
     if let Some(line) = line {
+        ensure!(
+            line.len() <= 4096 && !line.trim().is_empty() && !line.chars().any(char::is_control),
+            "選択した行を確認できません。原稿で編集してください。"
+        );
         for (i, (_, source)) in files.iter().enumerate() {
             if let Some(row) = find_unique(source, line)? {
                 ensure!(context.is_none(), "{AMBIGUOUS}");
@@ -114,6 +116,10 @@ pub(super) fn locate_with_line(
                 context = Some((i, row.start + span.start..row.start + span.end));
             }
         }
+        ensure!(
+            context.is_some(),
+            "選択した行が原稿と一致しません。原稿で編集してください。"
+        );
     }
     let mut target = None;
     for (i, (file, source)) in files.into_iter().enumerate() {
@@ -150,6 +156,43 @@ pub(super) fn locate_with_line(
         );
     }
     Ok(target)
+}
+
+pub(super) type Glyph = (u32, f32, f32, f32, f32);
+
+pub(super) fn equation_number(text: &[Glyph], i: usize, width: f32) -> Option<u32> {
+    let g = *text.get(i)?;
+    let mut label = None;
+    let mut digits = String::new();
+    for a in text
+        .iter()
+        .filter(|a| a.1 > width * 0.7 && ((a.2 + a.4) - (g.2 + g.4)).abs() < 20.)
+    {
+        if let Some(c) = char::from_u32(a.0)
+            && !c.is_whitespace()
+        {
+            if matches!(c, '(' | '（') {
+                label = Some(a);
+            }
+            digits.push(c);
+        }
+    }
+    let body = digits.strip_suffix([')', '）'])?;
+    let number = body.rsplit_once(['(', '（'])?.1.parse().ok()?;
+    // A reference at the end of right-aligned prose is not an equation.
+    // Require a separate label, at least one glyph height from the body.
+    let label = label?;
+    let mut left = width;
+    let mut right = 0.0_f32;
+    for a in text
+        .iter()
+        .filter(|a| a.0 > 32 && a.1 < label.1 && ((a.2 + a.4) - (label.2 + label.4)).abs() < 20.)
+    {
+        left = left.min(a.1);
+        right = right.max(a.3);
+    }
+    (left > width * 0.19 && left < width * 0.65 && label.1 - right >= (label.4 - label.2).max(8.))
+        .then_some(number)
 }
 
 fn simple_equation(node: &LinkedNode<'_>) -> bool {
@@ -258,6 +301,24 @@ mod tests {
     }
 
     #[test]
+    fn equation_label_must_be_separate_from_the_text() {
+        let row = |body: &str, left: f32| {
+            body.chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    let x = left + i as f32 * 6.;
+                    (c as u32, x, 10., x + 5., 20.)
+                })
+                .collect::<Vec<Glyph>>()
+        };
+        let prose = row("Research results from experiment (1)", 340.);
+        assert_eq!(equation_number(&prose, 3, 600.), None);
+        let mut math = row("CO₂ + H₂ → CO + H₂O", 235.);
+        math.extend(row("(1)", 536.));
+        assert_eq!(equation_number(&math, 0, 600.), Some(1));
+        assert_eq!(equation_number(&math, math.len() - 1, 600.), Some(1));
+    }
+    #[test]
     fn numbered_equation_changes_only_the_math_body() {
         let doc = "#let eq(i, x) = x\n#eq(1, $ a_1 arrow.r b $)\n#eq(2, $ a_1 arrow.r b $)";
         let files = || [("paper.typ".into(), doc.to_string())];
@@ -299,6 +360,18 @@ mod tests {
                 )
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn drag_cannot_target_a_literal_on_an_unrelated_line() {
+        let doc = "#let name = \"AL\" + \"PHA\"\nGenerated #name\n\nLiteral ALPHA";
+        let files = || [("main.typ".into(), doc.to_owned())];
+        for new in [None, Some("LPHAz")] {
+            assert!(locate_with_line(files(), "LPHA", Some("Generated ALPHA"), new).is_err());
+            assert!(locate_with_line(files(), "LPHA", Some(""), new).is_err());
+            let target = locate_with_line(files(), "LPHA", Some("Literal ALPHA"), new).unwrap();
+            assert_eq!(&doc[target.span], "LPHA");
         }
     }
 

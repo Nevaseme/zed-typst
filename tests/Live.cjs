@@ -66,7 +66,7 @@ async function checkPdf() {
     assert.equal(pdf.subarray(0,5).toString(), "%PDF-");
     assert.ok(!fs.existsSync(path.join(root, "main.pdf")));
     if (!process.argv[3]) return;
-    const run = (args, input) => execFileSync(process.argv[3], args, {input, windowsHide:true, timeout:15000});
+    const run = (args, input) => execFileSync(process.argv[3], args, {input, windowsHide:true, timeout:15000, stdio:"pipe"});
     function pack(bytes) {
         const size = Buffer.alloc(4);
         size.writeUInt32LE(bytes.length);
@@ -90,6 +90,10 @@ async function checkPdf() {
     assert.equal(hits.length,1);
     assert.equal(hits[0][0],1);
     assert.equal(second.text.slice(hits[0][1],hits[0][2]), "Alpha");
+    // A broken pipe must not silently turn "alphabet" into a hit for "alpha".
+    const truncated = pack(Buffer.from("alphabet")).subarray(0, 4 + 5);
+    assert.throws(() => run(["pdf-search",saved,"0","0"],truncated),
+        err => Number.isInteger(err.status) && err.status !== 0);
     assert.deepEqual(fs.readFileSync(saved),pdf);
     console.log("PASS in-memory PDF, links, rendered page, text and search offsets");
 }

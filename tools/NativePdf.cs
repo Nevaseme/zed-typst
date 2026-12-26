@@ -103,7 +103,9 @@ namespace TypstTools {
             var input=new BinaryReader(Console.OpenStandardInput());
             int length=input.ReadInt32();
             Require(length>0&&length<=16384);
-            string query=Program.Utf8.GetString(input.ReadBytes(length));
+            byte[] bytes=input.ReadBytes(length);
+            Require(bytes.Length==length);
+            string query=Program.Utf8.GetString(bytes);
             Require(query.Length>0);
             var hits=new List<object>();
             int total=FPDF_GetPageCount(doc);
