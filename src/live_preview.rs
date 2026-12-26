@@ -5,13 +5,124 @@ use super::live_pages::{self as pages, Layout, MAX_CACHE, MAX_PAGES};
 use super::*;
 use gpui::{MouseButton, Point, RenderImage, point, size};
 use std::collections::BTreeMap;
+use std::sync::{Mutex, Weak};
+
+type Strips = Vec<pages::Strip<Arc<RenderImage>>>;
+type Rendered = (
+    usize,
+    u64,
+    Option<(pages::PageSize, Strips)>,
+    Option<Arc<pages::Scene>>,
+);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Target {
+    index: usize,
+    width: u32,
+    revision: u64,
+}
+
+struct RenderJob {
+    target: Target,
+    path: PathBuf,
+    server: Weak<LanguageServer>,
+    previous: Option<(u64, Option<Arc<pages::Scene>>, Strips)>,
+}
+
+impl RenderJob {
+    fn start(self, executor: &gpui::BackgroundExecutor) -> Pending {
+        let start = Instant::now();
+        Pending {
+            target: self.target,
+            start,
+            task: executor.spawn(self.run(start)),
+        }
+    }
+    async fn run(self, start: Instant) -> Result<Rendered> {
+        let Self {
+            target: Target { index, width, .. },
+            previous,
+            server,
+            path,
+        } = self;
+        let server = server.upgrade().context("Tinymist stopped")?;
+        let mut value = command(
+            &server,
+            "tinymist.exportSvg",
+            vec![
+                json!(path),
+                json!({"pages":[(index+1).to_string()]}),
+                json!({"write":false}),
+            ],
+        )
+        .await?
+        .context("No compiled document")?;
+        let total = value["total_pages"]
+            .as_u64()
+            .context("Missing page count")? as usize;
+        ensure!(total <= MAX_PAGES, "Too many pages");
+        if index >= total {
+            return anyhow::Ok((total, 0, None, None));
+        }
+        let item = &mut value["items"][0];
+        ensure!(
+            item["page"].as_u64() == Some(index as u64),
+            "Unexpected page"
+        );
+        let Value::String(data) = item["data"].take() else {
+            anyhow::bail!("Missing SVG")
+        };
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::hash::DefaultHasher::new();
+        data.hash(&mut hasher);
+        let hash = hasher.finish();
+        if previous.as_ref().is_some_and(|p| p.0 == hash) {
+            return Ok((total, hash, None, previous.and_then(|p| p.1)));
+        }
+        let prior = previous.as_ref().and_then(|(_, scene, _)| scene.as_deref());
+        let raster_start = Instant::now();
+        let mut bitmap = pages::rasterize(&data, width, prior)?;
+        let old = previous
+            .as_ref()
+            .map_or(&[][..], |(_, _, strips)| strips.as_slice());
+        let mut fresh = 0usize;
+        let image = bitmap.strips(
+            old,
+            |img| img.as_bytes(0),
+            |w, h, data| {
+                fresh += data.len();
+                let buf = image::RgbaImage::from_raw(w, h, data).context("Invalid bitmap")?;
+                Ok(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
+            },
+        )?;
+        log::trace!(
+            "Live raster page={} partial={} export={:.1}ms draw={:.1}ms patched={} strips={} new_bytes={}",
+            index + 1,
+            bitmap.reused,
+            raster_start.duration_since(start).as_secs_f64() * 1000.,
+            raster_start.elapsed().as_secs_f64() * 1000.,
+            bitmap.patched,
+            image.len(),
+            fresh
+        );
+        // Different SVG can still produce identical pixels.
+        let frame = (fresh != 0).then_some((bitmap.size, image));
+        Ok((total, hash, frame, bitmap.scene.map(Arc::from)))
+    }
+}
+
+struct Pending {
+    target: Target,
+    start: Instant,
+    task: Task<Result<Rendered>>,
+}
 
 struct Page {
     revision: u64,
     resolution: u32,
     hash: u64,
-    scene: Option<Box<pages::Scene>>,
-    image: Vec<pages::Strip<Arc<RenderImage>>>,
+    scene: Option<Arc<pages::Scene>>,
+    image: Strips,
     painted: Cell<bool>,
 }
 
@@ -39,6 +150,7 @@ pub(super) struct Live {
     revision: u64,
     rendering: Option<Task<()>>,
     _socket: Task<()>,
+    idle_page: Arc<Mutex<Option<RenderJob>>>,
     clicked: Option<Instant>,
     sender: smol::channel::Sender<String>,
     session: Session,
@@ -61,6 +173,74 @@ async fn connect(port: u16) -> Result<async_tungstenite::WebSocketStream<smol::n
     )
 }
 
+enum Update {
+    Changed(Option<Pending>),
+    Unchanged,
+    Jump((usize, f32, f32)),
+}
+
+// Read the socket off the window thread. Once Tinymist has compiled an edit,
+// the first visible page can start exporting while GPUI is still handling
+// input. Keep at most one prepared job. No polling or additional LSP session.
+async fn watch(
+    port: u16,
+    requests: smol::channel::Receiver<String>,
+    updates: smol::channel::Sender<Update>,
+    idle: Arc<Mutex<Option<RenderJob>>>,
+    executor: gpui::BackgroundExecutor,
+) {
+    use async_tungstenite::tungstenite::Message;
+    use futures::{FutureExt as _, StreamExt as _};
+
+    for attempt in 0..4 {
+        if attempt > 0 {
+            executor.timer(Duration::from_millis(250 * attempt)).await;
+        }
+        let result: Result<()> = async {
+            let mut socket = connect(port).await?;
+            let mut frames = pages::FrameHistory::default();
+            socket.send(Message::Text("current".into())).await?;
+            loop {
+                let incoming = futures::select_biased! {
+                    request = requests.recv().fuse() => {
+                        let Ok(request) = request else { return Ok(()) };
+                        socket.send(Message::Text(request.into())).await?;
+                        continue;
+                    }
+                    incoming = socket.next().fuse() => incoming,
+                };
+                let data = incoming.context("Preview disconnected")??;
+                ensure!(!data.is_close(), "Preview closed");
+                let raw = data.into_data();
+                let update = if raw.starts_with(b"diff-v1,") || raw.starts_with(b"new,") {
+                    if frames.repeated(&raw) {
+                        Update::Unchanged
+                    } else {
+                        let job = idle.try_lock().ok().and_then(|mut slot| slot.take());
+                        Update::Changed(job.map(|mut job| {
+                            job.target.revision += 1;
+                            job.start(&executor)
+                        }))
+                    }
+                } else if let Some(pos) = pages::parse_jump(&raw) {
+                    Update::Jump(pos)
+                } else {
+                    continue;
+                };
+                drop(raw);
+                if updates.send(update).await.is_err() {
+                    return Ok(());
+                }
+            }
+        }
+        .await;
+        if result.is_ok() || requests.is_closed() {
+            return;
+        }
+        log::debug!("Typst preview socket: {:?}", result.err());
+    }
+}
+
 impl Live {
     pub(super) fn new(
         session: Session,
@@ -72,52 +252,29 @@ impl Live {
         cx: &mut Context<Self>,
     ) -> Self {
         let (sender, receiver) = smol::channel::bounded::<String>(8);
+        let (updates, events) = smol::channel::bounded(4);
+        let idle_page = Arc::new(Mutex::new(None));
+        let worker = cx.background_spawn(watch(
+            port,
+            receiver,
+            updates,
+            idle_page.clone(),
+            cx.background_executor().clone(),
+        ));
         let task = cx.spawn(async move |this, cx| {
-            use async_tungstenite::tungstenite::Message;
-            use futures::{FutureExt as _, StreamExt as _};
-            for attempt in 0..4 {
-                if attempt > 0 {
-                    cx.background_executor().timer(Duration::from_millis(250 * attempt)).await;
-                }
-                let result: Result<()> = async {
-                    let mut socket = connect(port).await?;
-                    socket.send(Message::Text("current".into())).await?;
-                    loop {
-                        futures::select_biased! {
-                            request=receiver.recv().fuse()=>{
-                                let Ok(request)=request else{return Ok(())};
-                                socket.send(Message::Text(request.into())).await?;
-                            }
-                            incoming=socket.next().fuse()=>{
-                                let Some(incoming)=incoming else{anyhow::bail!("Preview disconnected")};
-                                let data=incoming?;
-                                if data.is_close(){anyhow::bail!("Preview closed")}
-                                let raw=data.into_data();
-                                if raw.starts_with(b"diff-v1,")||raw.starts_with(b"new,"){
-                                    this.update(cx,|view,cx|{
-                                        view.revision+=1;
-                                        if view.failure.take().is_some(){cx.notify();}
-                                        view.refresh(cx);
-                                    })?;
-                                }else if let Some(pos)=pages::parse_jump(&raw){
-                                    this.update(cx,|view,cx|{
-                                        if view.follow && view.visible && view.clicked.is_none_or(|t|t.elapsed()>Duration::from_millis(200)){
-                                            view.pending=Some(pos);
-                                            view.apply_jump(cx);
-                                        }
-                                    })?;
-                                }
-                            }
-                        }
-                    }
-                }
-                .await;
-                if result.is_ok() || this.upgrade().is_none() {
+            let _worker = worker;
+            while let Ok(update) = events.recv().await {
+                if this
+                    .update(cx, |view, cx| view.receive(update, cx))
+                    .is_err()
+                {
                     return;
                 }
-                log::debug!("Typst preview socket: {:?}", result.err());
             }
-            this.update(cx, |view, cx| view.error("Tinymist disconnected. Refresh the preview.", cx)).ok();
+            this.update(cx, |view, cx| {
+                view.error("Tinymist disconnected. Refresh the preview.", cx);
+            })
+            .ok();
         });
         cx.on_release(|v, cx| {
             for (_, p) in std::mem::take(&mut v.pages) {
@@ -135,6 +292,7 @@ impl Live {
             revision: 0,
             rendering: None,
             _socket: task,
+            idle_page,
             clicked: None,
             sender,
             session,
@@ -151,6 +309,7 @@ impl Live {
         self.visible
     }
     pub(super) fn hide(&mut self) {
+        self.set_idle_page(None);
         self.visible = false;
         self.window = None;
         self.pending = None;
@@ -214,7 +373,7 @@ impl Live {
             .clamp(32, 3072)
             .next_multiple_of(32)
     }
-    fn next(&self) -> Option<(usize, u32, u64)> {
+    fn next(&self, prepare: bool) -> Option<Target> {
         if !self.visible
             || self.revision == 0
             || self.layout.width <= 0.
@@ -233,76 +392,115 @@ impl Live {
         slots
             .into_iter()
             .find(|p| {
-                self.pages
-                    .get(&p.index)
-                    .is_none_or(|old| old.resolution != width || old.revision != self.revision)
+                prepare
+                    || self
+                        .pages
+                        .get(&p.index)
+                        .is_none_or(|old| old.resolution != width || old.revision != self.revision)
             })
-            .map(|p| (p.index, width, self.revision))
+            .map(|p| Target {
+                index: p.index,
+                width,
+                revision: self.revision,
+            })
     }
+    fn job(&mut self, prepare: bool) -> Option<RenderJob> {
+        let target = self.next(prepare)?;
+        let previous = self
+            .pages
+            .get_mut(&target.index)
+            .filter(|p| p.resolution == target.width)
+            .map(|p| {
+                let scene = if prepare {
+                    p.scene.clone()
+                } else {
+                    p.scene.take()
+                };
+                (p.hash, scene, p.image.clone())
+            });
+        Some(RenderJob {
+            target,
+            server: Arc::downgrade(&self.session.server),
+            path: self.source.clone(),
+            previous,
+        })
+    }
+
+    fn set_idle_page(&self, job: Option<RenderJob>) {
+        if let Ok(mut page) = self.idle_page.lock() {
+            *page = job;
+        }
+    }
+
+    fn prepare_edit(&mut self) {
+        if self.failure.is_none() && !self.pages.is_empty() {
+            // Only share the most visible page's existing Arc handles. No
+            // image copies, new processes or background polling while idle.
+            let job = self.job(true);
+            self.set_idle_page(job);
+        }
+    }
+
+    fn receive(&mut self, update: Update, cx: &mut Context<Self>) {
+        let pending = match update {
+            Update::Jump(pos) => {
+                if self.follow
+                    && self.visible
+                    && self
+                        .clicked
+                        .is_none_or(|t| t.elapsed() > Duration::from_millis(200))
+                {
+                    self.pending = Some(pos);
+                    self.apply_jump(cx);
+                }
+                return;
+            }
+            Update::Unchanged if self.failure.is_none() && !self.pages.is_empty() => {
+                log::trace!("Live unchanged cursor frame");
+                return;
+            }
+            Update::Unchanged => None,
+            Update::Changed(pending) => pending,
+        };
+        self.revision += 1;
+        if self.failure.take().is_some() {
+            cx.notify();
+        }
+        self.start_render(pending, cx);
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.rendering.is_some() || self.next().is_none() {
+        self.start_render(None, cx);
+    }
+
+    fn start_render(&mut self, pending: Option<Pending>, cx: &mut Context<Self>) {
+        if self.rendering.is_some() {
             return;
         }
-        // At most one export and raster job per preview. A new change replaces
-        // all queued work, even if the compiler is slower than typing.
+        let Some(target) = self.next(false) else {
+            self.prepare_edit();
+            return;
+        };
+        // A scroll, resize or newer update may have overtaken the worker.
+        // Fall back to the normal visible-page queue in that case.
+        let mut pending = pending.filter(|p| p.target == target);
+        self.set_idle_page(None);
         self.rendering = Some(cx.spawn(async move |this, cx| {
             let mut failures = 0;
             loop {
-                let Ok(Some((index, width, revision, server, path, previous))) = this.update(cx, |v, _| {
-                    let (index, width, rev) = v.next()?;
-                    // Move the parsed tree into the worker so replacing thousands of
-                    // glyphs does not run their destructors on the window thread.
-                    let previous = v.pages.get_mut(&index)
-                        .filter(|p| p.resolution == width)
-                        .map(|p| (p.hash, p.scene.take(), p.image.clone()));
-                    Some((index, width, rev, v.session.server.clone(), v.source.clone(), previous))
-                }) else {
-                    break;
+                let queued = pending.is_some();
+                let work = if let Some(work) = pending.take() {
+                    work
+                } else {
+                    let Ok(Some(job)) = this.update(cx, |v, _| v.job(false)) else {
+                        break;
+                    };
+                    job.start(cx.background_executor())
                 };
-                let start = Instant::now();
-                let result = cx
-                    .background_spawn(async move {
-                        let mut value = command(&server, "tinymist.exportSvg", vec![json!(path), json!({"pages":[(index+1).to_string()]}), json!({"write":false})])
-                            .await?
-                            .context("No compiled document")?;
-                        let total = value["total_pages"].as_u64().context("Missing page count")? as usize;
-                        ensure!(total <= MAX_PAGES, "Too many pages");
-                        if index >= total {
-                            return anyhow::Ok((total, 0, None, None));
-                        }
-                        let item = &mut value["items"][0];
-                        ensure!(item["page"].as_u64() == Some(index as u64), "Unexpected page");
-                        let Value::String(data) = item["data"].take() else { anyhow::bail!("Missing SVG") };
-                        use std::hash::{Hash, Hasher};
-                        let mut hasher = std::hash::DefaultHasher::new();
-                        data.hash(&mut hasher);
-                        let hash = hasher.finish();
-                        if previous.as_ref().is_some_and(|p| p.0 == hash) {
-                            return Ok((total, hash, None, previous.and_then(|p| p.1)));
-                        }
-                        let prior = previous.as_ref().and_then(|(_, scene, _)| scene.as_deref());
-                        let raster_start = Instant::now();
-                        let mut bitmap = pages::rasterize(&data, width, prior)?;
-                        let old = previous.as_ref().map_or(&[][..], |(_, _, strips)| strips.as_slice());
-                        let mut fresh = 0usize;
-                        let image = bitmap.strips(old, |img| img.as_bytes(0), |w, h, data| {
-                            fresh += data.len();
-                            let buf = image::RgbaImage::from_raw(w, h, data).context("Invalid bitmap")?;
-                            Ok(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
-                        })?;
-                        log::trace!(
-                            "Live raster page={} partial={} export={:.1}ms draw={:.1}ms patched={} strips={} new_bytes={}",
-                            index + 1, bitmap.reused,
-                            raster_start.duration_since(start).as_secs_f64() * 1000.,
-                            raster_start.elapsed().as_secs_f64() * 1000.,
-                            bitmap.patched, image.len(), fresh
-                        );
-                        // Different SVG can still produce identical pixels.
-                        let frame = (fresh != 0).then_some((bitmap.size, image));
-                        Ok((total, hash, frame, bitmap.scene))
-                    })
-                    .await;
-                let (total, hash, image, scene) = match result {
+                let Target { index, width, revision } = work.target;
+                let start = work.start;
+                log::trace!("Live export rev={revision} queued={queued}");
+                let (total, hash, image, scene) = match work.task.await {
                     Ok(data) => {
                         failures = 0;
                         data
@@ -379,7 +577,10 @@ impl Live {
                     break;
                 }
             }
-            this.update(cx, |v, _| v.rendering = None).ok();
+            this.update(cx, |v, _| {
+                v.rendering = None;
+                v.prepare_edit();
+            }).ok();
         }));
     }
     fn evict(&mut self, cx: &mut Context<Self>) {

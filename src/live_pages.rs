@@ -10,6 +10,61 @@ pub const GAP: f32 = 10.;
 pub const MAX_PAGES: usize = 100_000;
 pub const MAX_CACHE: usize = 36 * 1024 * 1024;
 
+/// Tinymist 0.15 sends a render delta even for cursor-only source lookups.
+/// Recognize only the single-layout, paged tsvr v0 format. Treat the page
+/// fingerprints and sizes as opaque bytes. Never dereference archive offsets.
+#[derive(Default)]
+pub struct FrameHistory {
+    pages: Vec<u8>,
+}
+
+impl FrameHistory {
+    pub fn repeated(&mut self, frame: &[u8]) -> bool {
+        let Some((pages, empty)) = Self::layout(frame) else {
+            self.pages.clear();
+            return false;
+        };
+        if empty && self.pages == pages {
+            return true;
+        }
+        self.pages.clear();
+        self.pages.extend_from_slice(pages);
+        false
+    }
+
+    fn layout(frame: &[u8]) -> Option<(&[u8], bool)> {
+        // Fixed trailer for one layout with five module metadata entries.
+        // Each page contains a 16-byte fingerprint and two 32-bit dimensions.
+        const TRAILER: usize = 132;
+        let body = frame.strip_prefix(b"diff-v1,")?;
+        let split = body.len().checked_sub(TRAILER)?;
+        let (head, tail) = body.split_at(split);
+        let words: [i32; TRAILER / 4] = std::array::from_fn(|i| {
+            let start = i * 4;
+            i32::from_le_bytes([
+                tail[start],
+                tail[start + 1],
+                tail[start + 2],
+                tail[start + 3],
+            ])
+        });
+        const TSVR: i32 = i32::from_le_bytes(*b"tsvr");
+        #[rustfmt::skip]
+        let [
+            0, 0, page_offset, count @ 1..=4096, 0, 1, -24, 0, region_offset, 1, -24, 1, -20, 1,
+            3, _, gc, 5, _, fonts, 6, _, glyphs, 4, _, vectors, 7, -60, 0,
+            TSVR, 0, -68, 5,
+        ] = words else { return None };
+        if page_offset != -(count * 24 + 8) || region_offset != page_offset - 32 {
+            return None;
+        }
+        let (items, pages) = head.split_at(head.len().checked_sub(count as usize * 24)?);
+        let empty =
+            items.len() == 32 && items[..24] == [0; 24] && [gc, fonts, glyphs, vectors] == [0; 4];
+        Some((pages, empty))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PageSize {
     pub w: f32,
@@ -815,6 +870,91 @@ pub fn rasterize(encoded: &str, width: u32, previous: Option<&Scene>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cursor_frame(fingerprint: u8) -> Vec<u8> {
+        // One page, no module changes. The last 8 bytes before the page table
+        // describe the glyph cache and can vary independently of the page.
+        let mut frame = b"diff-v1,".to_vec();
+        frame.extend([0u8; 32]);
+        frame.extend([fingerprint; 16]);
+        frame.extend(595f32.to_le_bytes());
+        frame.extend(842f32.to_le_bytes());
+        let trailer: [i32; 33] = [
+            0,
+            0,
+            -32,
+            1,
+            0,
+            1,
+            -24,
+            0,
+            -64,
+            1,
+            -24,
+            1,
+            -20,
+            1,
+            3,
+            -116,
+            0,
+            5,
+            -128,
+            0,
+            6,
+            -128,
+            0,
+            4,
+            -128,
+            0,
+            7,
+            -60,
+            0,
+            i32::from_le_bytes(*b"tsvr"),
+            0,
+            -68,
+            5,
+        ];
+        frame.extend(trailer.into_iter().flat_map(i32::to_le_bytes));
+        frame
+    }
+
+    #[test]
+    fn only_unchanged_cursor_frames_can_skip_export() {
+        let mut history = FrameHistory::default();
+        let mut frame = cursor_frame(1);
+        assert!(!history.repeated(&frame));
+        assert!(history.repeated(&frame));
+        frame[32] = 17;
+        assert!(history.repeated(&frame));
+        frame[56..60].copy_from_slice(&420f32.to_le_bytes());
+        assert!(!history.repeated(&frame));
+        assert!(!history.repeated(&cursor_frame(2)));
+        for end in [68, 56, 44, 32] {
+            let mut changed = cursor_frame(2);
+            let pos = changed.len() - end;
+            changed[pos] = 1;
+            assert!(!history.repeated(&changed));
+        }
+    }
+
+    #[test]
+    fn reconnect_or_unknown_format_forces_a_new_export() {
+        let mut history = FrameHistory::default();
+        let frame = cursor_frame(3);
+        assert!(!history.repeated(&frame));
+        for n in 0..frame.len() {
+            assert!(!history.repeated(&frame[..n]));
+            assert!(!history.repeated(&frame));
+        }
+        for offset in [120, 116, 16, 12, 4] {
+            let mut invalid = frame.clone();
+            invalid[frame.len() - offset] = 0xff;
+            assert!(!history.repeated(&invalid));
+            assert!(!history.repeated(&frame));
+        }
+        assert!(!history.repeated(b"new,"));
+        assert!(!history.repeated(&frame));
+    }
 
     // Reassemble the same strips as GPUI for pixel-level assertions.
     fn rasterize(encoded: &str, width: u32, previous: Option<(&Scene, &[u8])>) -> Result<Bitmap> {

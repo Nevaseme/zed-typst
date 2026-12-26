@@ -89,12 +89,13 @@ async function run() {
         if (prefix.startsWith("jump,")) jump = prefix.slice(5).split(" ").map(Number);
     };
     await until(() => frame > 0, "first frame");
-    async function checkPage(color) {
+    async function checkPage(...colors) {
         const result = await command("tinymist.exportSvg", main, {pages:["2"]}, {write:false});
         assert.equal(result.total_pages,2);
         assert.equal(result.items.length,1);
         assert.equal(result.items[0].page,1);
-        assert.ok(Buffer.from(result.items[0].data,"base64").toString().toLowerCase().includes(color));
+        const svg = Buffer.from(result.items[0].data, "base64").toString().toLowerCase();
+        for (const color of colors) assert.ok(svg.includes(color), "Missing color " + color);
         assert.ok(!fs.existsSync(path.join(root,"main.svg")));
     }
     await checkPage("ef2626");
@@ -104,6 +105,20 @@ async function run() {
     await until(() => frame > previous, "unsaved update");
     await checkPage("243af2");
     assert.equal(fs.readFileSync(chapter,"utf8"),original);
+
+    // Wait for a new frame for each edit, then export the visible page once.
+    // Both main and included files must still reflect their unsaved changes.
+    const originalMain = fs.readFileSync(main, "utf8");
+    for (const [version, color] of [[2, "af4201"], [3, "02a4d9"]]) {
+        const prior = frame;
+        send({method:"textDocument/didChange", params:{
+            textDocument:{uri:pathToFileURL(main).href, version},
+            contentChanges:[{text:originalMain + "\n\n" + source(color)}]
+        }});
+        await until(() => frame > prior, "main document update");
+        await checkPage(color, "243af2");
+    }
+    assert.equal(fs.readFileSync(main, "utf8"), originalMain);
     await command("tinymist.scrollPreview",id,{event:"panelScrollTo",filepath:chapter,line:0,character:2});
     await until(() => jump, "source location");
     assert.equal(jump[0],2);
