@@ -160,18 +160,27 @@ jobs:
             [[ "$(printf '%s\n%s\n' "$prev" "$version" | sort -V | tail -1)" == "$version" ]]
           fi
           assets=(Zed-Typst-Manager.exe Zed-Typst-Windows-x64.zip editor-sources.zip dependency-sources.zip BUILD.json SHA256SUMS.txt)
+          delta=(Zed-Typst-Update-x64-*.zip)
+          [[ "${#delta[@]}" == 1 && "${delta[0]}" =~ ^Zed-Typst-Update-x64-[a-f0-9]{64}\.zip$ ]]
+          assets+=("${delta[0]}")
           sha256sum --check --strict SHA256SUMS.txt
           cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          **[Download Zed-Typst-Manager.exe](https://github.com/Nevaseme/zed-typst/releases/latest/download/Zed-Typst-Manager.exe)**
+
+          Choose Install, open Zed Typst, then press F8 in a document. For an existing Zed installation, see the [setup and restore instructions](https://github.com/Nevaseme/zed-typst#readme).
+
+          Windows x64 · Unsigned · GPL-3.0-or-later and bundled third-party licenses. Corresponding sources are in the two source archives and this tag.
+
           **[Zed-Typst-Manager.exe をダウンロード](https://github.com/Nevaseme/zed-typst/releases/latest/download/Zed-Typst-Manager.exe)**
 
-          「インストール」を押したら、デスクトップの「Zed Typst」からエディタを起動できます。原稿で F8 を押すとプレビューが開きます。
+          「日本語」を選んでインストールすると、「Zed Typst」または既存の「Zed」からエディタを起動できます。原稿で F8 を押すとプレビューが開きます。
 
-          [使い方](https://github.com/Nevaseme/zed-typst#readme) · Windows x64 · コード署名なし
+          [使い方](https://github.com/Nevaseme/zed-typst/blob/main/README.ja.md) · Windows x64 · コード署名なし
 
           対応ソースは editor-sources.zip、dependency-sources.zip とこのタグのソースに収録しています。GPL-3.0-or-later および同梱の第三者ライセンスが適用されます。
           NOTES
-          echo "[エディタのビルド手順](https://github.com/$GH_REPO/tree/$(jq -r .builderCommit BUILD.json)/builder)" >> "$RUNNER_TEMP/notes.md"
-          gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Zed Typst Manager $manager · Zed 本体 $version" --notes-file "$RUNNER_TEMP/notes.md" "${assets[@]}"
+          echo "[Build scripts / ビルド手順](https://github.com/$GH_REPO/tree/$(jq -r .builderCommit BUILD.json)/builder)" >> "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Zed Typst Manager $manager · Zed $version" --notes-file "$RUNNER_TEMP/notes.md" "${assets[@]}"
           id=$(gh api "repos/$GH_REPO/releases?per_page=100" | jq -er --arg tag "$TAG" '.[] | select(.tag_name==$tag and .draft==true) | .id')
           [[ "$id" =~ ^[0-9]+$ ]]
           gh api "repos/$GH_REPO/releases/$id" > "$RUNNER_TEMP/remote.json"

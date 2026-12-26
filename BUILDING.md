@@ -1,10 +1,12 @@
-# ビルド
+# Building Zed Typst
 
-Windows x64、PowerShell 7、Git、Python 3.11 以降、Rustup、Visual Studio の C++ ツール、Windows SDK、.NET Framework 4.8、WebView2 Runtime を使用します。C++ の Spectre 対策ライブラリも必要です。
+English · [日本語](BUILDING.ja.md)
 
-## ローカルでの確認
+Use Windows x64 with PowerShell 7, Git, Python 3.11 or newer, Rustup, Visual Studio C++ tools with Spectre-mitigated libraries, Windows SDK, .NET Framework 4.8 and the WebView2 Runtime.
 
-リリースの `BUILD.json` を作業ディレクトリに置きます。エディタには `builderCommit` の版、Manager とパッケージにはリリースタグの版のスクリプトを使います。
+## Local build
+
+Place the release's `BUILD.json` in the working directory. Use `builderCommit` for the editor build. Package with the scripts from the release tag. Copy `out/core` between checkouts if needed.
 
 ```powershell
 $b = Get-Content ./BUILD.json -Raw | ConvertFrom-Json
@@ -16,30 +18,20 @@ python builder/core.py check-package
 ./tests/Install.ps1
 ```
 
-エディタの成果物は `out/core`、配布ファイルは `out/release` に出力します。別のチェックアウトでパッケージ化する場合は `out/core` をコピーします。Manager 単体は `./builder/Build-Manager.ps1` でビルドできます。
+Distribution files go into `out/release`. Run `./builder/Build-Manager.ps1` for Manager alone. The installer tests use a dedicated test executable, local release files and a disposable profile. The test destination for Zed.exe is inside that profile.
 
 ## GitHub Actions
 
-[Build editor](.github/workflows/build.yml) は main への push、毎日 01:23、09:23、17:23 UTC、手動実行時に Zed 安定版と最新の配布版を比較します。
+[Build editor](.github/workflows/build.yml) compares upstream stable Zed with the latest distribution on pushes to main, on manual dispatch and daily at 01:23, 09:23 and 17:23 UTC. [builder/core.py](builder/core.py) lists the inputs.
 
-| 変更内容 | 処理 |
-| --- | --- |
-| Zed の版・コミット、Rust コード、パッチ、本体のビルド手順 | 本体をビルド |
-| Manager、TypstTools、`preview/` の HTML・JavaScript、パッケージ作成手順 | 公開済みの本体と対応ソースを再利用して再梱包 |
-| ビルド入力に変更なし | 公開せず終了 |
+- An upstream revision or editor input change triggers compilation. Ordinary builds use sccache when available. Manual `force` bypasses it.
+- Changes confined to Manager, TypstTools, preview assets or packaging can reuse the published editor and matching sources.
+- Unchanged inputs skip publication. Incompatible changes to the Rust and JavaScript protocol require a new editor and matching assets.
 
-判定対象は [builder/core.py](builder/core.py) の `EDITOR_INPUTS` と `PACKAGE_INPUTS` です。初回や互換性を確認できない場合は本体をビルドします。手動実行の `force` で再ビルドを指定できます。
+[Publish Windows release](.github/workflows/publish.yml) verifies the hashes from GitHub and `BUILD.json`, tests recovery, installation, updates and rollback, then publishes immutable release assets. Manual packaging accepts the `build_id` of a successful run whose artifacts have not expired. [Measure Rust build cache](.github/workflows/cache-benchmark.yml) compares cold and warm builds and publishes no release.
 
-[Publish Windows release](.github/workflows/publish.yml) は再利用時に変更不可のリリースタグを指定し、GitHub のハッシュと `BUILD.json` の各ファイルのハッシュを照合します。公開前に新しい ZIP からの本体の復元、導入・更新・切り戻しをテストします。手動で再梱包する場合は保存期間内の成功したビルドの実行 ID を `build_id` に指定できます。
+## Source and licenses
 
-PDF 編集画面とズーム処理は `app/preview-v1/` から読み込みます。Rust と JavaScript 間の通信に互換性のない変更を加える場合は本体側も更新し、両方を同時に配布してください。
+The changes to Zed, Manager and TypstTools use [GPL-3.0-or-later](LICENSE). Each release includes `editor-sources.zip` and `dependency-sources.zip`. See `manager/` and `tools/` at the release tag for the other components.
 
-[Measure Rust build cache](.github/workflows/cache-benchmark.yml) は手動計測専用です。同じソースを別々の Windows ランナーでビルドし、sccache の初回と再利用時を計測します。同じコミットの Build editor の Cargo 所要時間がキャッシュなしの比較対象です。計測で作った本体は公開しません。
-
-互換性の問題でビルドやテストが失敗した場合は、前のリリースを維持します。配布先のリポジトリ ID は固定です。公開には GitHub の immutable releases を有効にします。
-
-## ソースとライセンス
-
-- エディタの変更、Manager、TypstTools は [GPL-3.0-or-later](LICENSE) です。TypstTools のソースは各タグの `tools/` にあります。
-- 各リリースの `editor-sources.zip` に変更後のエディタ、`dependency-sources.zip` に依存ソースを収録しています。Manager のソースは各タグの `manager/` にあります。
-- [Zed](https://github.com/zed-industries/zed)、[Tinymist](https://github.com/Myriad-Dreamin/tinymist)、[Typst 拡張](https://github.com/weethet/typst.zed) などのライセンスは配布パッケージの `licenses/` を参照してください。
+The binary package includes third-party notices in `licenses/`, including [Zed](https://github.com/zed-industries/zed), [Tinymist](https://github.com/Myriad-Dreamin/tinymist) and the [Typst extension](https://github.com/zed-extensions/typst).

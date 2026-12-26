@@ -41,7 +41,7 @@ async fn run_tool(
     root: &std::path::Path,
     force: bool,
 ) -> Result<String> {
-    let exe = std::env::current_exe()?.with_file_name("TypstTools.exe");
+    let exe = application_dir()?.join("TypstTools.exe");
     ensure!(
         exe.is_file(),
         "TypstTools.exe is missing. Reinstall Zed Typst."
@@ -429,31 +429,40 @@ impl Preview {
         }
     }
     fn tools(&self, cx: &Context<Self>) -> impl IntoElement {
-        let mut row = h_flex().flex_wrap().px_2().pb_1().gap_1();
+        let mut row = h_flex().flex_wrap().w_full().px_2().py_1().gap_1();
         for (mode, name) in [
             (Mode::Live, "Live"),
             (Mode::Pdf, "PDF"),
+            (Mode::Edit, "Edit PDF"),
             (Mode::Draft, "Draft"),
         ] {
+            if (mode == Mode::Edit && !self.features[0])
+                || (mode == Mode::Draft && !self.features[1])
+            {
+                continue;
+            }
             row = row.child(
                 Button::new(name, name)
                     .toggle_state(self.mode == mode)
                     .on_click(cx.listener(move |p, _, w, cx| p.switch(mode, w, cx))),
             );
         }
-        if matches!(self.mode, Mode::Pdf | Mode::Edit) {
-            row = row.child(
-                Button::new("edit-pdf", "Edit")
-                    .toggle_state(self.mode == Mode::Edit)
-                    .on_click(cx.listener(|p, _, win, cx| {
-                        let next = if p.mode == Mode::Edit {
-                            Mode::Pdf
+        if self.mode == Mode::Live {
+            row = row
+                .child(
+                    Button::new(
+                        "follow",
+                        if self.follow {
+                            "Follow: On"
                         } else {
-                            Mode::Edit
-                        };
-                        p.switch(next, win, cx);
-                    })),
-            );
+                            "Follow: Off"
+                        },
+                    )
+                    .toggle_state(self.follow)
+                    .on_click(cx.listener(|p, _, _, cx| p.toggle(cx))),
+                )
+                .child(Button::new("out", "−").on_click(cx.listener(|p, _, _, _| p.zoom(-1))))
+                .child(Button::new("in", "+").on_click(cx.listener(|p, _, _, _| p.zoom(1))));
         }
         if matches!(self.mode, Mode::Pdf | Mode::Edit) {
             row = row.child(
@@ -462,26 +471,30 @@ impl Preview {
                     .on_click(cx.listener(|p, _, win, cx| p.tool("export-pdf", win, cx))),
             );
         }
-        row = row.child(
-            Button::new(
-                "low-memory",
-                if self.light.is_some() {
-                    "Low RAM: On"
-                } else {
-                    "Low RAM"
-                },
+        row = row
+            .child(
+                Button::new(
+                    "pop",
+                    if self.floating.is_some() {
+                        "Dock"
+                    } else {
+                        "Window"
+                    },
+                )
+                .on_click(cx.listener(|p, _, win, cx| p.float(win, cx))),
             )
-            .toggle_state(self.light.is_some())
-            .on_click(cx.listener(|p, _, w, cx| p.toggle_light(w, cx))),
-        );
-        for (kind, label) in [
-            ("table", "Table"),
-            ("image", "Image"),
-            ("outline", "Outline"),
-        ] {
+            .child(
+                Button::new("more-tools", "Tools")
+                    .toggle_state(self.more_tools)
+                    .on_click(cx.listener(|p, _, _, cx| {
+                        p.more_tools = !p.more_tools;
+                        cx.notify();
+                    })),
+            );
+        if self.failed {
             row = row.child(
-                Button::new(kind, label)
-                    .on_click(cx.listener(move |p, _, w, cx| p.tool(kind, w, cx))),
+                Button::new("retry", "Retry")
+                    .on_click(cx.listener(|p, _, win, cx| p.restart(win, cx))),
             );
         }
         if self.mode == Mode::Page {
@@ -501,6 +514,37 @@ impl Preview {
                         .disabled(self.page >= self.pages)
                         .on_click(cx.listener(|p, _, win, cx| p.turn_page(1, win, cx))),
                 );
+        }
+        row
+    }
+    fn extra_tools(&self, cx: &Context<Self>) -> impl IntoElement {
+        let mut row = h_flex().flex_wrap().w_full().px_2().pb_1().gap_1().child(
+            Button::new("refresh", "Refresh")
+                .on_click(cx.listener(|p, _, win, cx| p.restart(win, cx))),
+        );
+        if self.features[2] || self.light.is_some() {
+            row = row.child(
+                Button::new(
+                    "low-memory",
+                    if self.light.is_some() {
+                        "Low RAM: On"
+                    } else {
+                        "Low RAM"
+                    },
+                )
+                .toggle_state(self.light.is_some())
+                .on_click(cx.listener(|p, _, w, cx| p.toggle_light(w, cx))),
+            );
+        }
+        for (kind, label) in [
+            ("table", "Table"),
+            ("image", "Image"),
+            ("outline", "Outline"),
+        ] {
+            row = row.child(
+                Button::new(kind, label)
+                    .on_click(cx.listener(move |p, _, w, cx| p.tool(kind, w, cx))),
+            );
         }
         row
     }
@@ -576,6 +620,9 @@ impl Preview {
         });
     }
     fn toggle_light(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        if !self.features[2] && self.light.is_none() {
+            return;
+        }
         if self.light.is_some() {
             self.switch(Mode::Live, win, cx);
             return;
@@ -601,6 +648,9 @@ impl Preview {
         cx.notify();
     }
     fn switch(&mut self, mode: Mode, win: &mut Window, cx: &mut Context<Self>) {
+        if (mode == Mode::Edit && !self.features[0]) || (mode == Mode::Draft && !self.features[1]) {
+            return;
+        }
         if mode == self.mode {
             return;
         }

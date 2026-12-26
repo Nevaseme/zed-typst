@@ -54,6 +54,7 @@ actions!(
 );
 
 pub fn init(cx: &mut App) {
+    schedule_updates(cx);
     cx.observe_new(|workspace: &mut Workspace, window, _cx| {
         if window.is_none() {
             return;
@@ -81,6 +82,117 @@ pub fn init(cx: &mut App) {
     })
     .detach();
     tools_init(cx);
+}
+
+// The integrated install replaces just Zed.exe. Keep all other assets and
+// editor data in the managed slot, never in the original Zed profile.
+fn integrated_slot() -> Option<PathBuf> {
+    static SLOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| {
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+        let expected = local.join("Programs").join("Zed").join("Zed.exe");
+        if !std::env::current_exe()
+            .ok()?
+            .as_os_str()
+            .eq_ignore_ascii_case(expected.as_os_str())
+        {
+            return None;
+        }
+        let root = local.join("ZedTypst");
+        let bytes = std::fs::read(root.join("integration.json")).ok()?;
+        let config: Value = serde_json::from_slice(&bytes).ok()?;
+        let slot = config.get("slot")?.as_str()?;
+        if slot.len() != 16 || !slot.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(root.join("versions").join(slot))
+    })
+    .clone()
+}
+
+pub fn managed_profile() -> Option<String> {
+    let slot = integrated_slot()?;
+    Some(slot.parent()?.parent()?.join("data").to_str()?.to_owned())
+}
+
+fn application_dir() -> std::io::Result<PathBuf> {
+    if let Some(slot) = integrated_slot() {
+        return Ok(slot.join("app"));
+    }
+    let mut path = std::env::current_exe()?;
+    path.pop();
+    Ok(path)
+}
+
+// One timer per editor process, never one per window or preview. Only a
+// Manager installation can opt in. The Manager rechecks consent and the lock.
+fn schedule_updates(cx: &mut App) {
+    let integrated = integrated_slot();
+    if integrated.is_none()
+        && std::env::var_os("ZED_TYPST_MANAGED").as_deref() != Some(std::ffi::OsStr::new("1"))
+    {
+        return;
+    }
+    let (Ok(exe), Some(local)) = (std::env::current_exe(), std::env::var_os("LOCALAPPDATA")) else {
+        return;
+    };
+    let root = PathBuf::from(local).join("ZedTypst");
+    let Some(slot) = integrated
+        .as_deref()
+        .or_else(|| exe.parent().and_then(|p| p.parent()))
+    else {
+        return;
+    };
+    if slot.parent() != Some(root.join("versions").as_path())
+        || !slot
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return;
+    }
+    let manager = slot.join("Zed-Typst-Manager.exe");
+    if integrated.is_some() {
+        let path = manager.clone();
+        let base = root.clone();
+        cx.on_app_quit(move |_| {
+            let base = base.clone();
+            let path = path.clone();
+            async move {
+                if base.join("pending").is_file() {
+                    util::command::new_command(path)
+                        .current_dir(base)
+                        .arg("--finish")
+                        .spawn()
+                        .log_err();
+                }
+            }
+        })
+        .detach();
+    }
+    cx.spawn(async move |cx| {
+        let mut immediate = integrated.is_some();
+        loop {
+            if !immediate {
+                cx.background_executor()
+                    .timer(Duration::from_secs(6 * 3600 + 15))
+                    .await;
+            }
+            immediate = false;
+            if !manager.is_file() {
+                break;
+            }
+            if let Err(error) = util::command::new_command(&manager)
+                .current_dir(&root)
+                .arg("--auto")
+                .status()
+                .await
+            {
+                log::warn!("Zed Typst update check failed: {error}");
+            }
+        }
+    })
+    .detach();
 }
 
 fn path_of(buffer: &Entity<Buffer>, cx: &App) -> Option<PathBuf> {
@@ -235,7 +347,7 @@ impl HasWindowHandle for Parent {
 }
 
 fn preview_assets() -> std::io::Result<PathBuf> {
-    Ok(std::env::current_exe()?.with_file_name("preview-v1"))
+    Ok(application_dir()?.join("preview-v2"))
 }
 
 struct Surface {
@@ -356,6 +468,10 @@ struct Preview {
     editor: WeakEntity<Editor>,
     selection: Option<Subscription>,
     sync_task: Option<Task<()>>,
+    idle_task: Option<Task<()>>,
+    sleeping: bool,
+    more_tools: bool,
+    features: [bool; 3],
     session: Option<Session>,
     surface: Option<Rc<Surface>>,
     generation: u64,
@@ -393,6 +509,10 @@ impl Preview {
             editor: editor.downgrade(),
             selection: None,
             sync_task: None,
+            idle_task: None,
+            sleeping: false,
+            more_tools: false,
+            features: settings_ui::typst_features::enabled(),
             session: None,
             surface: None,
             generation: 0,
@@ -413,6 +533,13 @@ impl Preview {
             saves: None,
         };
         this.watch(&editor, window, cx);
+        cx.observe_window_activation(window, |p, window, cx| {
+            if window.is_window_active() {
+                p.features = settings_ui::typst_features::enabled();
+                cx.notify();
+            }
+        })
+        .detach();
         cx.subscribe_in(&workspace, window, |this, ws, event: &workspace::Event, window,cx| {
             if matches!(event, workspace::Event::ActiveItemChanged)
                 // Avoid act_as here: when this preview itself becomes active,
@@ -594,6 +721,8 @@ impl Preview {
     }
 
     fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sleeping = false;
+        self.idle_task = None;
         if self.mode != Mode::Live {
             self.compile_pdf(window, true, cx);
             return;
@@ -687,7 +816,7 @@ impl Preview {
             let zoom =
                 ZOOM.get_or_init(|| std::fs::read_to_string(preview_assets()?.join("zoom.js")));
             let Ok(source) = zoom else {
-                log::error!("Could not load preview-v1/zoom.js");
+                log::error!("Could not load preview-v2/zoom.js");
                 return;
             };
             let script = format!("{source}({direction})");
@@ -714,7 +843,7 @@ impl Item for Preview {
         format!("Preview · {name}").into()
     }
 
-    fn deactivated(&mut self, _: &mut Window, _: &mut Context<Self>) {
+    fn deactivated(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         if self.floating.is_some() {
             return;
         }
@@ -723,56 +852,44 @@ impl Item for Preview {
         if let Some(surface) = &self.surface {
             surface.hide()
         }
+        // Preserve manually scrolled previews, detached windows and PDF edits.
+        // Reclaim only a genuinely hidden Live tab after a grace period.
+        if self.mode == Mode::Live && self.follow && !self.sleeping {
+            self.idle_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(120))
+                    .await;
+                this.update(cx, |p, cx| {
+                    if p.mode == Mode::Live
+                        && p.follow
+                        && p.floating.is_none()
+                        && p.surface.as_ref().is_some_and(|s| s.bounds.get().is_none())
+                    {
+                        p.generation = 0;
+                        p.sleeping = true;
+                        p.stop(cx);
+                        log::debug!("Released hidden Typst preview");
+                    }
+                })
+                .ok();
+            }));
+        }
     }
 }
 
 impl Render for Preview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let live = self.mode == Mode::Live;
-        let mut body = v_flex().size_full().track_focus(&self.focus).child(
-            h_flex()
-                .w_full()
-                .px_2()
-                .py_1()
-                .gap_1()
-                .when(live, |row| {
-                    row.child(
-                        Button::new(
-                            "follow",
-                            if self.follow {
-                                "Follow: On"
-                            } else {
-                                "Follow: Off"
-                            },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle(cx))),
-                    )
-                    .child(
-                        Button::new("out", "−")
-                            .on_click(cx.listener(|this, _, _, _| this.zoom(-1))),
-                    )
-                    .child(
-                        Button::new("in", "+").on_click(cx.listener(|this, _, _, _| this.zoom(1))),
-                    )
-                    .child(div().w(px(1.)))
-                })
-                .child(
-                    Button::new("refresh", if self.failed { "Retry" } else { "Refresh" })
-                        .on_click(cx.listener(|this, _, window, cx| this.restart(window, cx))),
-                )
-                .child(
-                    Button::new(
-                        "pop",
-                        if self.floating.is_some() {
-                            "Dock"
-                        } else {
-                            "Window"
-                        },
-                    )
-                    .on_click(cx.listener(|this, _, win, cx| this.float(win, cx))),
-                ),
-        );
-        body = body.child(self.tools(cx));
+        self.idle_task = None;
+        if self.sleeping {
+            self.restart(window, cx);
+        }
+        let mut body = v_flex()
+            .size_full()
+            .track_focus(&self.focus)
+            .child(self.tools(cx));
+        if self.more_tools {
+            body = body.child(self.extra_tools(cx));
+        }
         if let Some(note) = &self.pdf_note {
             body = body.child(div().px_2().text_sm().child(note.clone()));
         }

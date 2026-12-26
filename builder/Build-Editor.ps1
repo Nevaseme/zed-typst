@@ -43,6 +43,11 @@ Push-Location $src
 try{
     $elapsed=[Diagnostics.Stopwatch]::StartNew()
     cargo build --release --timings -j $Jobs -p zed --bin zed -p cli --bin cli
+    if($LASTEXITCODE -and !$MeasureOnly -and $env:RUSTC_WRAPPER -eq 'sccache'){
+        Write-Warning 'Cached build failed. Retrying Cargo once without sccache.'
+        Remove-Item Env:RUSTC_WRAPPER
+        cargo build --release --timings -j $Jobs -p zed --bin zed -p cli --bin cli
+    }
     if($LASTEXITCODE){throw 'Zed build failed'}
     $seconds=[Math]::Round($elapsed.Elapsed.TotalSeconds,1)
     Write-Host "Cargo build took $seconds seconds"

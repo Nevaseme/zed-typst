@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+using System.Windows.Forms;
+
+internal sealed class Integration {
+    public string slot {get;set;}
+    public string original {get;set;}
+    public string installed {get;set;}
+    public string prior {get;set;}
+}
+
+internal static partial class Manager {
+    // Restrict replacement to a per-user standard install. No elevated worker
+    // or user-provided destination. TEST builds never consult the live path.
+    internal static string InstallPath {
+        get {
+#if TEST
+            return Path.Combine(Root,@"Programs\Zed\Zed.exe");
+#else
+            return Path.Combine(local,@"Programs\Zed\Zed.exe");
+#endif
+        }
+    }
+    static string Backup {get{return Path.Combine(Root,"Zed.original.exe");}}
+    static string Marker {get{return Path.Combine(Root,"integration.json");}}
+    static string Queue {get{return Path.Combine(Root,"pending");}}
+    internal static bool Integrated {get{return File.Exists(Marker);}}
+    internal static bool Pending {get{return File.Exists(Queue);}}
+    internal static string RestartMessage {get{return I18n.T("Zed を終了すると更新を適用します。","Quit Zed to finish updating.");}}
+    static string Changed {get{return I18n.T("Zed のファイルが変更されています。上書きを中止しました。","Zed files have changed. No files were replaced.");}}
+    static Integration ReadIntegration(){return Feed.Read<Integration>(Marker);}
+    static bool ConfirmIntegration(){
+#if TEST
+        return true;
+#else
+        return MessageBox.Show(InstallPath+"\n\n"+I18n.T(
+            "Zed を終了してください。署名付きの本体をバックアップし、署名のない Zed Typst に置き換えます。設定は別に保存します。Manager の「公式 Zed に戻す」で復元できます。続けますか？",
+            "Close Zed first. Manager will back up the signed executable and replace it with unsigned Zed Typst. Settings stay separate. Use Restore official Zed to undo this change. Continue?"),
+            "Zed Typst Manager",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)==DialogResult.Yes;
+#endif
+    }
+    static void CheckPaths(){
+        foreach(string path in new[]{Root,Path.GetDirectoryName(InstallPath),
+            Path.GetDirectoryName(Path.GetDirectoryName(InstallPath)),InstallPath,Backup,Marker}){
+            if((Directory.Exists(path)||File.Exists(path))&&(File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)
+                throw new IOException(Changed);
+        }
+    }
+    static void CheckOfficial(){
+#if !TEST
+        var info=FileVersionInfo.GetVersionInfo(InstallPath);
+        if(info.ProductName!="Zed"||info.CompanyName!="Zed Industries, Inc.")throw new IOException(Changed);
+        // Ask Windows to check both Authenticode validity and the publisher.
+        const string command="$s=Get-AuthenticodeSignature -LiteralPath ([IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'),'Programs','Zed','Zed.exe'));"+
+            "if($s.Status -ne 'Valid' -or $s.SignerCertificate.GetNameInfo('SimpleName',$false) -ne 'Zed Industries Inc'){exit 1};exit 0";
+        var ps=Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe");
+        using(var p=Process.Start(new ProcessStartInfo(ps,"-NoLogo -NoProfile -NonInteractive -Command \""+command+"\""){
+            UseShellExecute=false,CreateNoWindow=true})){
+            if(!p.WaitForExit(45000)||p.ExitCode!=0)
+                throw new IOException(I18n.T("公式 Zed の署名を確認できません。","Cannot verify the official Zed signature."));
+        }
+#endif
+    }
+    static string SeparateOnly {get{return I18n.T("この版は別インストール専用です。公式 Zed に戻してから選択してください。","This version requires a separate install. Restore official Zed before selecting it.");}}
+    static string EditorFile(Slot slot){
+        var dir=slot.PathName();
+        if(AssemblyNameForSlot(dir)<new Version(2,3,0,0))
+            throw new IOException(SeparateOnly);
+        if(Feed.Hash(Path.Combine(dir,"package.json"))!=slot.index)throw new IOException(Changed);
+        string file=Path.Combine(dir,Feed.Editor);
+        if(Feed.Hash(file)!=Feed.Read<Package>(Path.Combine(dir,"package.json")).files["app/Zed.exe"])throw new IOException(Changed);
+        return file;
+    }
+    static Version AssemblyNameForSlot(string dir){
+        return System.Reflection.AssemblyName.GetAssemblyName(Path.Combine(dir,Feed.Program)).Version;
+    }
+    static bool InUse(){
+        try{using(File.Open(InstallPath,FileMode.Open,FileAccess.ReadWrite,FileShare.None))return false;}
+        catch(IOException){return true;}
+        catch(UnauthorizedAccessException){return true;}
+    }
+    static void Swap(string source,string expected,string next){
+        CheckPaths();
+        string tmp=InstallPath+"."+Guid.NewGuid().ToString("N")+".new";
+        try{
+            File.Copy(source,tmp);
+            if(Feed.Hash(tmp)!=next||Feed.Hash(InstallPath)!=expected)throw new IOException(Changed);
+            if(InUse())throw new IOException(I18n.T("Zed を終了してから再試行してください。","Close Zed and try again."));
+            File.Replace(tmp,InstallPath,null);
+            if(Feed.Hash(InstallPath)!=next)throw new IOException(Changed);
+        }finally{if(File.Exists(tmp))File.Delete(tmp);}
+    }
+    static void InstallInPlace(Selection s){
+        CheckPaths();
+        string file=EditorFile(s.Active());
+        if(!File.Exists(InstallPath))throw new FileNotFoundException(InstallPath);
+        string original=Feed.Hash(InstallPath);
+        CheckOfficial();
+        if(InUse())throw new IOException(I18n.T("Zed を終了してから再試行してください。","Close Zed and try again."));
+        if(!File.Exists(Backup))File.Copy(InstallPath,Backup);
+        if(Feed.Hash(Backup)!=original)throw new IOException(Changed);
+        var meta=new Integration{slot=s.Active().directory,original=original,installed=Feed.Hash(file)};
+        Save("integration.json",meta);
+        try{
+            Swap(file,original,meta.installed);
+            s.tabs=true;Save("state.json",s);
+        }catch{
+            if(File.Exists(InstallPath)&&Feed.Hash(InstallPath)==original)File.Delete(Marker);
+            throw;
+        }
+    }
+    static void RestoreOfficial(){
+        CheckPaths();
+        var meta=ReadIntegration();
+        string now=Feed.Hash(InstallPath);
+        if(Feed.Hash(Backup)!=meta.original)throw new IOException(Changed);
+        if(now!=meta.original){
+            if(now!=meta.installed&&now!=meta.prior)throw new IOException(Changed);
+            Swap(Backup,now,meta.original);
+        }
+        if(Feed.Hash(InstallPath)!=meta.original)throw new IOException(Changed);
+        File.Delete(Queue);
+        File.Delete(Marker);
+        File.Delete(Backup);
+    }
+    // The running editor owns its old slot until it exits. Keep the new
+    // selection durable and retry at shutdown or on the next Manager launch.
+    static void Commit(Selection s){
+        if(Integrated){
+            CheckPaths();
+            var meta=ReadIntegration();
+            if(Feed.Hash(Backup)!=meta.original||Feed.Hash(InstallPath)!=meta.installed)throw new IOException(Changed);
+            EditorFile(s.Active());
+            File.WriteAllText(Queue,"");
+        }
+        Save("state.json",s);
+        if(Integrated)Finish(s,false);
+    }
+    static bool Finish(Selection s,bool wait){
+        if(!Integrated||!Pending)return true;
+        CheckPaths();
+        var meta=ReadIntegration();
+        string now=Feed.Hash(InstallPath);
+        if(Feed.Hash(Backup)!=meta.original||(now!=meta.installed&&now!=meta.prior))throw new IOException(Changed);
+        if(s.Active().directory!=meta.slot||now!=meta.installed){
+            for(int attempt=0;InUse();attempt++){
+                if(!wait||attempt>=60)return false;
+                Thread.Sleep(200);
+            }
+            ValidateSlot(s.Active());
+            string file=EditorFile(s.Active());
+            var next=new Integration{slot=s.Active().directory,original=meta.original,installed=Feed.Hash(file),prior=now};
+            Save("integration.json",next);
+            try{if(next.installed!=now)Swap(file,now,next.installed);}
+            catch{
+                if(Feed.Hash(InstallPath)==now)Save("integration.json",meta);
+                throw;
+            }
+        }
+        File.Delete(Queue);
+        return true;
+    }
+}

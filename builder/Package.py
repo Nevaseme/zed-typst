@@ -46,7 +46,7 @@ for f in ("app/Zed.exe","app/bin/zed.exe","app/x64/OpenConsole.exe","app/conpty.
     else:add(f,core/f)
 if (core/"app/WebView2Loader.dll").exists():add("app/WebView2Loader.dll",core/"app/WebView2Loader.dll")
 for name in editor.PREVIEW:
-    add("app/preview-v1/"+name,root/"preview"/name)
+    add("app/preview-v2/"+name,root/"preview"/name)
 for f in ("conpty-LICENSE.txt","conpty-NOTICE.md.txt","tinymist-LICENSE.txt","tree-sitter-typst-LICENSE.txt","typst-zed-LICENSE.txt","ratex-LICENSE.txt"):
     add("licenses/"+f,root/"licenses"/f)
 require(sha(tools/"pdfjs.tgz")=="7461aefcd27c4ef0dd76f9ca5760f09466eb6b3f934432670c12132e7b3d6faa","PDF.js checksum")
@@ -77,6 +77,7 @@ for fn in ("editor-sources.zip","dependency-sources.zip"):
         if fn.startswith("editor"):
             require(hashlib.sha256(z.read("editor/Cargo.lock")).hexdigest()==build["cargoLockSha256"],"Lock mismatch")
             modules=["editor/crates/zed/src/"+f for f in ("typst_preview.rs","typst_tools.rs","pdf_edit.rs","pdf_source.rs")]
+            modules+=["editor/crates/settings_ui/src/typst_features.rs"]
             modules+=["editor/crates/markdown/src/"+f for f in ("markdown_math.rs","math_delimiters.rs","math_raster.rs")]
             for name in modules:
                 require(name in z.namelist(),"Missing preview source")
@@ -90,9 +91,17 @@ build.update(tag=args.tag,builderCommit=build.get("builderCommit",args.builder),
 (dest/"BUILD.json").write_text(json.dumps(build,indent=2)+"\n",encoding="utf-8")
 manifest={"version":ver,"tag":args.tag,"commit":build["commit"],"protocol":1,
           "files":{name:sha(p) for name,p in sorted(files.items())}}
-with zipfile.ZipFile(dest/"Zed-Typst-Windows-x64.zip","w",compression=zipfile.ZIP_DEFLATED,compresslevel=6) as z:
-    for name,p in sorted(files.items()):z.write(p,name,compress_type=zipfile.ZIP_STORED if name.endswith(".zip") else zipfile.ZIP_DEFLATED)
-    z.writestr("package.json",json.dumps(manifest,indent=2))
+reusable={"app/Zed.exe","app/bin/zed.exe","app/conpty.dll","app/x64/OpenConsole.exe",
+          "runtime/tinymist.exe","app/pdfjs/pdf.min.mjs","app/pdfjs/pdf.worker.min.mjs"}
+require(reusable <= files.keys(), "Missing reusable files")
+patch="Zed-Typst-Update-x64-"+manifest["files"]["app/Zed.exe"]+".zip"
+for archive,skip in ((editor.PACKAGE, set()),(patch, reusable)):
+    with zipfile.ZipFile(dest/archive,"w",compression=zipfile.ZIP_DEFLATED,compresslevel=6) as z:
+        for name,p in sorted(files.items()):
+            if name not in skip:
+                z.write(p,name,compress_type=zipfile.ZIP_STORED if name.endswith(".zip") else zipfile.ZIP_DEFLATED)
+        z.writestr("package.json",json.dumps(manifest,indent=2))
+    print(archive, (dest/archive).stat().st_size, "bytes")
 digest="".join(sha(p)+"  "+p.name+"\n" for p in sorted(dest.glob("*")) if p.is_file() and p.name!="SHA256SUMS.txt")
 (dest/"SHA256SUMS.txt").write_text(digest,encoding="ascii")
 print(digest)

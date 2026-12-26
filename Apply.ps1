@@ -36,6 +36,7 @@ wry = { version = "=0.57.1", default-features = false }
 '@
 $manifest = Add-At $manifest "[target.'cfg(target_os = ""windows"")'.dependencies]" ($lf + $deps)
 $main = Read-Original 'crates/zed/src/main.rs'
+$main = Add-At $main '    let args = Args::parse();' ($lf+'    #[cfg(target_os = "windows")]'+$lf+'    let args = { let mut args = args; if args.user_data_dir.is_none() { args.user_data_dir = typst_preview::managed_profile(); } args };')
 $main = Add-At $main 'mod zed;' ($lf + '#[cfg(target_os = "windows")]' + $lf + 'mod typst_preview;')
 $main = Add-At $main '        svg_preview::init(cx);' ($lf + '        #[cfg(target_os = "windows")]' + $lf + '        typst_preview::init(cx);')
 $toolbarName = 'crates/zed/src/zed/quick_action_bar/preview.rs'
@@ -76,5 +77,20 @@ foreach ($module in @('zed','markdown')) {
         Write-IfDifferent $rel (Get-Content -LiteralPath "$PSScriptRoot/src/$name" -Raw)
     }
 }
+$settings='crates/settings_ui/src'
+if(Test-Path -LiteralPath "$Source/$settings/typst_features.rs"){throw 'Unexpected settings module'}
+Write-IfDifferent "$settings/typst_features.rs" (Get-Content -LiteralPath "$PSScriptRoot/src/typst_features.rs" -Raw)
+Write-IfDifferent "$settings/settings_ui.rs" (Add-At (Read-Original "$settings/settings_ui.rs") 'mod page_data;' ($lf+'pub mod typst_features;'))
+$link=@'
+            SettingsPageItem::SubPageLink(SubPageLink {
+                title: "Zed Typst".into(),
+                r#type: Default::default(),
+                description: Some("Edit PDF, Draft and Low RAM".into()),
+                search_aliases: &["Typst", "Edit PDF", "Draft", "Low RAM"],
+                json_path: None, in_json: false, files: USER,
+                render: crate::typst_features::render,
+            }),
+'@
+Write-IfDifferent "$settings/page_data.rs" (Add-At (Read-Original "$settings/page_data.rs") '            SettingsPageItem::SectionHeader("General Settings"),' ($lf+$link))
 Write-Host "Applied Typst and Markdown previews to $Source"
 & "$PSScriptRoot\builder\DrawIcon.ps1" -IconPath "$Source\crates\zed\resources\windows\app-icon-dev.ico" -PngPath "$Source\crates\zed\resources\app-icon-dev.png"

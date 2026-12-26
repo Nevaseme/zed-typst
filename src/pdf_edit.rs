@@ -11,7 +11,7 @@ impl Surface {
     ) -> Result<(Self, smol::channel::Receiver<String>)> {
         use std::borrow::Cow;
         use wry::http::Response;
-        let dir = std::env::current_exe()?.with_file_name("pdfjs");
+        let dir = application_dir()?.join("pdfjs");
         let assets = preview_assets()?;
         ensure!(
             assets.join("pdf_edit.html").is_file() && assets.join("pdf_edit.js").is_file(),
@@ -120,6 +120,8 @@ impl PdfSession {
         page: u32,
         old: String,
         new: Option<String>,
+        line_hint: Option<String>,
+        equation: Option<u32>,
         cx: &mut gpui::AsyncWindowContext,
     ) -> Result<(String, String)> {
         let ws = self.owner.update(cx, |p, cx| {
@@ -154,7 +156,15 @@ impl PdfSession {
                         raw.trim_start_matches('\u{feff}').replace("\r\n", "\n"),
                     ));
                 }
-                pdf_source::locate(sources, &old, replacement.as_deref())
+                if let Some(number) = equation {
+                    return pdf_source::locate_equation(sources, number, replacement.as_deref());
+                }
+                pdf_source::locate_with_line(
+                    sources,
+                    &old,
+                    line_hint.as_deref(),
+                    replacement.as_deref(),
+                )
             })
             .await?;
         let file = target.file.clone();
@@ -167,7 +177,7 @@ impl PdfSession {
             .await?;
         let ed = item.downcast::<Editor>().context("原稿を開けません。")?;
         let line = target.source[..target.span.start].matches('\n').count() + 1;
-        let label = format!(
+        let mut label = format!(
             "{}  L{line}",
             target
                 .file
@@ -175,6 +185,9 @@ impl PdfSession {
                 .unwrap_or_default()
                 .to_string_lossy()
         );
+        if let Some(number) = equation {
+            label = format!("式（{number}） · {label}");
+        }
         let save = self.owner.update_in(cx, |p, win, cx| {
             self.current(p, cx)?;
             let buffer = source(&ed, cx).context("Typst 原稿を確認できません。")?;
@@ -250,16 +263,25 @@ impl Preview {
             };
             let mut checked = None;
             while let Ok(message) = rx.recv().await {
-                let Ok((id, page, old, new)) =
-                    serde_json::from_str::<(u32, u32, String, Option<String>)>(&message)
-                else {
+                let Ok((id, page, old, new, line, equation)) = serde_json::from_str::<(
+                    u32,
+                    u32,
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    Option<u32>,
+                )>(&message) else {
                     continue;
                 };
                 let applying = new.is_some();
-                let result = if applying && checked.as_ref() != Some(&(page, old.clone())) {
+                let result = if applying
+                    && checked.as_ref() != Some(&(page, old.clone(), line.clone(), equation))
+                {
                     Err(anyhow::anyhow!("本文をもう一度選択してください。"))
                 } else {
-                    session.change(page, old.clone(), new, cx).await
+                    session
+                        .change(page, old, new, line.clone(), equation, cx)
+                        .await
                 };
                 let Ok(Some(view)) = session.owner.update(cx, |p, _| {
                     p.surface
@@ -272,7 +294,7 @@ impl Preview {
                 let (ok, note, literal) = match result {
                     Ok((label, literal)) => {
                         if !applying {
-                            checked = Some((page, literal.clone()));
+                            checked = Some((page, literal.clone(), line, equation));
                         }
                         (true, label, Some(literal))
                     }

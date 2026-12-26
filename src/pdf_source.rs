@@ -14,12 +14,13 @@ fn literal(node: &LinkedNode<'_>, span: &Range<usize>) -> bool {
     use SyntaxKind::*;
     match node.kind() {
         Text | Space => true,
-        Markup | Heading | Emph | Strong | ListItem | EnumItem | TermItem => {
-            node.children().all(|child| {
-                let range = child.range();
-                range.end <= span.start || range.start >= span.end || literal(&child, span)
-            })
-        }
+        // Only the text under a markup node is editable. Walk through calls
+        // to reach #align(...)[...] and named arguments such as caption: [...].
+        Markup | Heading | Emph | Strong | ListItem | EnumItem | TermItem | FuncCall | Args
+        | Named | ContentBlock => node.children().all(|child| {
+            let range = child.range();
+            range.end <= span.start || range.start >= span.end || literal(&child, span)
+        }),
         _ => false,
     }
 }
@@ -68,30 +69,60 @@ fn compact(text: &str, mixed: bool) -> (std::borrow::Cow<'_, str>, Vec<usize>) {
     }
 }
 
-pub(super) fn locate(
+// Return byte offsets in the unmodified source, including any real spacing.
+fn find_unique(source: &str, value: &str) -> Result<Option<Range<usize>>> {
+    let mixed = value.chars().any(japanese) && value.chars().any(western);
+    let (needle, _) = compact(value, mixed);
+    let (text, removed) = compact(source, mixed);
+    let Some(start) = text.find(needle.as_ref()) else {
+        return Ok(None);
+    };
+    let end = start + needle.len();
+    let next = start + needle.chars().next().unwrap().len_utf8();
+    ensure!(!text[next..].contains(needle.as_ref()), "{AMBIGUOUS}");
+    Ok(Some(
+        start + removed.partition_point(|&p| p <= start)
+            ..end + removed.partition_point(|&p| p < end),
+    ))
+}
+
+const AMBIGUOUS: &str =
+    "同じ文字列が複数あります。前後の文字も含めて選ぶか、原稿で編集してください。";
+
+pub(super) fn locate_with_line(
     files: impl IntoIterator<Item = (PathBuf, String)>,
     value: &str,
+    line: Option<&str>,
     replacement: Option<&str>,
 ) -> Result<Target> {
     ensure!(
         !value.trim().is_empty() && value.len() <= 2048 && !value.chars().any(char::is_control),
         "本文を1行選んでください。"
     );
-    let mixed = value.chars().any(japanese) && value.chars().any(western);
-    let (needle, _) = compact(value, mixed);
+    let files: Vec<_> = files.into_iter().collect();
+    // A drag selection may occur in several places. Narrow it down only if
+    // the rendered line is unique and the selection is unique inside it.
+    let line = line
+        .filter(|s| s.len() <= 4096 && !s.trim().is_empty() && !s.chars().any(char::is_control));
+    let mut context = None;
+    if let Some(line) = line {
+        for (i, (_, source)) in files.iter().enumerate() {
+            if let Some(row) = find_unique(source, line)? {
+                ensure!(context.is_none(), "{AMBIGUOUS}");
+                let span = find_unique(&source[row.clone()], value)?
+                    .ok_or_else(|| anyhow::anyhow!("選択した本文を確認できません。"))?;
+                context = Some((i, row.start + span.start..row.start + span.end));
+            }
+        }
+    }
     let mut target = None;
-    for (file, source) in files {
-        let (text, removed) = compact(&source, mixed);
-        if let Some(start) = text.find(needle.as_ref()) {
-            let end = start + needle.len();
-            let span = start + removed.partition_point(|&p| p <= start)
-                ..end + removed.partition_point(|&p| p < end);
-            // Count overlapping matches too. Never pick the first occurrence.
-            let next = start + needle.chars().next().unwrap().len_utf8();
-            ensure!(
-                target.is_none() && !text[next..].contains(needle.as_ref()),
-                "同じ文字列が複数あります。前後の文字も含めて選ぶか、原稿で編集してください。"
-            );
+    for (i, (file, source)) in files.into_iter().enumerate() {
+        let span = match &context {
+            Some((which, span)) => (*which == i).then(|| span.clone()),
+            None => find_unique(&source, value)?,
+        };
+        if let Some(span) = span {
+            ensure!(target.is_none(), "{AMBIGUOUS}");
             ensure!(
                 plain(&source, &span),
                 "数式・コード・生成された文字は原稿で編集してください。"
@@ -121,9 +152,155 @@ pub(super) fn locate(
     Ok(target)
 }
 
+fn simple_equation(node: &LinkedNode<'_>) -> bool {
+    use SyntaxKind::*;
+    !matches!(
+        node.kind(),
+        Hash | Code | CodeBlock | Error | LineComment | BlockComment
+    ) && node.children().all(|child| simple_equation(&child))
+}
+
+// Only a direct, numbered #eq(N, $ ... $) in markup is eligible. Never
+// round-trip the PDF glyphs as source, or replace the enclosing call.
+pub(super) fn locate_equation(
+    files: impl IntoIterator<Item = (PathBuf, String)>,
+    number: u32,
+    replacement: Option<&str>,
+) -> Result<Target> {
+    use SyntaxKind::{Args, Comma, Equation, FuncCall, Ident, Int, LeftParen, RightParen, Space};
+    let id = number.to_string();
+    let mut result = None;
+    for (file, source) in files {
+        if !source.contains("#eq") {
+            continue;
+        }
+        let tree = parse(&source);
+        let root = LinkedNode::new(&tree);
+        let mut found = None;
+        for call in root.children().filter(|n| n.kind() == FuncCall) {
+            let mut children = call.children();
+            let Some(name) = children.next() else {
+                continue;
+            };
+            if name.kind() != Ident || &source[name.range()] != "eq" {
+                continue;
+            }
+            let Some(args) = children.find(|a| a.kind() == Args) else {
+                continue;
+            };
+            let items: Vec<_> = args.children().filter(|a| a.kind() != Space).collect();
+            if items.len() < 4 || items[1].kind() != Int || &source[items[1].range()] != id {
+                continue;
+            }
+            ensure!(
+                found.is_none() && result.is_none(),
+                "同じ式番号が複数あります。原稿で編集してください。"
+            );
+            ensure!(
+                items.len() == 5
+                    && items[0].kind() == LeftParen
+                    && items[2].kind() == Comma
+                    && items[3].kind() == Equation
+                    && items[4].kind() == RightParen
+                    && simple_equation(&items[3]),
+                "この数式は原稿で編集してください。"
+            );
+            let range = items[3].range();
+            let inner = &source[range.start + 1..range.end - 1];
+            let text = inner.trim();
+            ensure!(
+                !text.is_empty() && text.len() <= 2048 && !text.chars().any(char::is_control),
+                "長い数式や複数行の数式は原稿で編集してください。"
+            );
+            let start = range.start + 1 + inner.len() - inner.trim_start().len();
+            found = Some(start..start + text.len());
+        }
+        if let Some(span) = found {
+            result = Some(Target { file, source, span });
+        }
+    }
+    let target =
+        result.ok_or_else(|| anyhow::anyhow!("式（{number}）に対応する #eq が見つかりません。"))?;
+    if let Some(new) = replacement {
+        ensure!(
+            !new.trim().is_empty()
+                && new.len() <= 2048
+                && !new.chars().any(char::is_control)
+                && !new.contains(['#', '$'])
+                && new != &target.source[target.span.clone()],
+            "数式の中身だけを1行で入力してください。"
+        );
+        let expr = format!("$ {new} $");
+        let formula = parse(&expr);
+        let node = LinkedNode::new(&formula);
+        ensure!(
+            formula.errors_and_warnings().0.is_empty()
+                && simple_equation(&node)
+                && node
+                    .children()
+                    .any(|n| n.kind() == Equation && n.range() == (0..expr.len())),
+            "数式の括弧や引用符を確認してください。"
+        );
+    }
+    Ok(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn locate(
+        files: impl IntoIterator<Item = (PathBuf, String)>,
+        value: &str,
+        replacement: Option<&str>,
+    ) -> Result<Target> {
+        locate_with_line(files, value, None, replacement)
+    }
+
+    #[test]
+    fn numbered_equation_changes_only_the_math_body() {
+        let doc = "#let eq(i, x) = x\n#eq(1, $ a_1 arrow.r b $)\n#eq(2, $ a_1 arrow.r b $)";
+        let files = || [("paper.typ".into(), doc.to_string())];
+        let t = locate_equation(files(), 2, Some("a_2 arrow.r b")).unwrap();
+        assert_eq!(t.span.start, doc.rfind("a_1").unwrap());
+        assert_eq!(&doc[t.span], "a_1 arrow.r b");
+        for value in ["a $ text $ b", "#read(\"x\")", "a_", "x\ny", "a // x"] {
+            assert!(locate_equation(files(), 1, Some(value)).is_err(), "{value}");
+        }
+        assert!(locate_equation(files(), 3, None).is_err());
+        assert!(locate_equation(files().into_iter().chain(files()), 1, None).is_err());
+        assert!(locate_equation([("p.typ".into(), "#eq(1, $ #x $)".into())], 1, None).is_err());
+    }
+    #[test]
+    fn content_and_selection_context() {
+        let doc = "#align(center)[前半の測定結果]\n#figure([図], caption: [後半の測定結果])";
+        let files = || [("main.typ".into(), doc.to_owned())];
+        assert!(locate(files(), "測定結果", None).is_err());
+        let t = locate_with_line(files(), "測定結果", Some("後半の測定結果"), Some("値")).unwrap();
+        assert_eq!(t.span.start, doc.rfind("測定結果").unwrap());
+        assert!(locate(files(), "前半の測定結果", Some("別の見出し")).is_ok());
+        assert!(locate(files(), "図", Some("]#read(\"x\")[")).is_err());
+        assert!(locate(files(), "center", None).is_err());
+        assert!(
+            locate(
+                [("main.typ".into(), "#text(\"本文\")".into())],
+                "本文",
+                None
+            )
+            .is_err()
+        );
+        for doc in ["図は図", "図の説明\n図の説明"] {
+            assert!(
+                locate_with_line(
+                    [("main.typ".into(), doc.into())],
+                    "図",
+                    doc.lines().next(),
+                    None
+                )
+                .is_err()
+            );
+        }
+    }
 
     #[test]
     fn locate_in_chapter_by_utf8_bytes() {

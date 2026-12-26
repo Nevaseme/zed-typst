@@ -8,6 +8,7 @@ $test=(New-Item -ItemType Directory -Path "$base\.build\check-$([DateTime]::UtcN
 $env:ZTM_TEST_ROOT="$test\profile"
 $env:ZTM_TEST_JSON="$test\release.json"
 $env:ZTM_TEST_ZIP="$files\Zed-Typst-Windows-x64.zip"
+$env:ZTM_TEST_UPDATE=$null
 $exe="$base\.build\manager\Manager.test.exe"
 & "$base\builder\Build-Manager.ps1" -Test
 $tag=(Get-Content "$files\BUILD.json" -Raw|ConvertFrom-Json).tag
@@ -15,6 +16,10 @@ $baseTag=$tag -replace '-r\d+$',''
 function Set-Feed([string]$Tag,[switch]$Unprotected,[switch]$BadHash){
     $assets=foreach($f in Get-ChildItem -LiteralPath $files -File){
         $name=$f.Name
+        if($name -like 'Zed-Typst-Update-x64-*.zip'){
+            if(!$env:ZTM_TEST_UPDATE){continue}
+            $f=Get-Item -LiteralPath $env:ZTM_TEST_UPDATE
+        }
         if($name -eq 'Zed-Typst-Windows-x64.zip'){$f=Get-Item -LiteralPath $env:ZTM_TEST_ZIP}
         $sha=(Get-FileHash -LiteralPath $f.FullName).Hash.ToLowerInvariant()
         if($BadHash -and $name -eq 'Zed-Typst-Windows-x64.zip'){$sha='0'*64}
@@ -64,7 +69,7 @@ if((Get-FileHash -LiteralPath $tool).Hash -ne (Get-FileHash -LiteralPath "$base\
 if(!(Test-Path -LiteralPath "$env:ZTM_TEST_ROOT\versions\$first\runtime\tinymist.exe")){throw 'Missing bundled compiler'}
 Write-Output 'PASS installed preview tools and Tinymist'
 foreach($file in 'pdf_edit.html','pdf_edit.js','zoom.js'){
-    $installed="$env:ZTM_TEST_ROOT\versions\$first\app\preview-v1\$file"
+    $installed="$env:ZTM_TEST_ROOT\versions\$first\app\preview-v2\$file"
     if((Get-FileHash -LiteralPath $installed).Hash -ne (Get-FileHash -LiteralPath "$base\preview\$file").Hash){
         throw "Preview asset mismatch: $file"
     }
@@ -110,23 +115,82 @@ try{
 Set-Feed $newTag -BadHash
 Invoke-Client update 1
 if((Read-State).current.directory -ne $first){throw 'Replaced working build on failure'}
+$delta=Get-Item -Path "$files\Zed-Typst-Update-x64-*.zip"
+if(@($delta).Count -ne 1 -or $delta.Length -ge (Get-Item $next).Length){throw 'Invalid delta package'}
+$env:ZTM_TEST_UPDATE="$test\delta.zip"
+Copy-Item -LiteralPath $delta.FullName -Destination $env:ZTM_TEST_UPDATE
+$zip=[IO.Compression.ZipFile]::Open($env:ZTM_TEST_UPDATE,[IO.Compression.ZipArchiveMode]::Update)
+try{
+    if($zip.GetEntry('app/Zed.exe') -or $zip.GetEntry('runtime/tinymist.exe')){throw 'Delta contains unchanged editor/compiler'}
+    $zip.GetEntry('package.json').Delete()
+    $entry=$zip.CreateEntry('package.json')
+    $writer=[IO.StreamWriter]::new($entry.Open())
+    $writer.Write(($meta|ConvertTo-Json -Depth 8));$writer.Dispose()
+}finally{$zip.Dispose()}
 Set-Feed $newTag
+Invoke-Client auto
+if((Read-State).current.directory -ne $first){throw 'Automatic check ran before the six-hour interval'}
 [IO.File]::SetLastWriteTimeUtc("$env:ZTM_TEST_ROOT\checked",[datetime]::UtcNow.AddDays(-1))
 Invoke-Client auto
 if((Read-State).current.tag -ne $newTag -or (Read-State).previous.directory -ne $first){throw 'Automatic update failed'}
+$log="$env:ZTM_TEST_ROOT\manager.log"
+if(!(Select-String -LiteralPath $log -SimpleMatch "Activated $newTag delta " -Quiet)){throw 'Did not use verified delta'}
+Write-Output "PASS verified delta ($($delta.Length) bytes) and six-hour check interval"
+Invoke-Client rollback
+# A missing old file must recover from the verified full download.
+$prior="$env:ZTM_TEST_ROOT\versions\$first\app\pdfjs\pdf.min.mjs"
+Rename-Item -LiteralPath $prior -NewName 'pdf.min.mjs.old'
+try{ Invoke-Client update }finally{ Rename-Item -LiteralPath "$prior.old" -NewName 'pdf.min.mjs' }
+if(!(Select-String -LiteralPath $log -SimpleMatch "Activated $newTag full " -Quiet)){throw 'Full package fallback failed'}
+Write-Output 'PASS full update fallback for missing local files'
 Invoke-Client rollback
 if((Read-State).current.directory -ne $first -or (Read-State).auto){throw 'Rollback failed'}
 Invoke-Client auto
 if((Read-State).current.directory -ne $first){throw 'Overrode automatic pause'}
 if((Get-FileHash -LiteralPath $profile).Hash -ne $settings){throw 'User settings overwritten'}
 if(Test-Path -LiteralPath "$env:ZTM_TEST_ROOT\Desktop\Zed Typst.lnk"){throw 'Restored deleted shortcut'}
-if(Test-Path -LiteralPath "$env:LOCALAPPDATA\Programs\Zed\Zed.exe"){
+# TEST builds resolve the destination and the backup under the disposable profile.
+$official=(New-Item -ItemType Directory "$env:ZTM_TEST_ROOT\Programs\Zed").FullName+'\Zed.exe'
+Copy-Item -LiteralPath $exe -Destination $official
+$originalHash=(Get-FileHash -LiteralPath $official).Hash
+if(Test-Path -LiteralPath $official){
     Invoke-Client official
     if((Read-State).tabs){throw 'Official mode failed'}
     Invoke-Client tabs
     if(!(Read-State).tabs){throw 'Return to tabs failed'}
 }
 Write-Output 'PASS immutable metadata, download validation, atomic activation, auto-update, settings, rollback'
+
+# Selecting a named release must not depend on the order of the API listing.
+Invoke-Client "select-$tag" 1 # feed deliberately still points to newTag
+Invoke-Client "select-$newTag"
+if((Read-State).auto -or !(Read-State).usePrevious){throw 'Explicit version was not selected'}
+Invoke-Client update
+if((Read-State).current.tag -ne $newTag -or (Read-State).usePrevious){throw 'Latest version not restored'}
+Invoke-Client integrate
+$marker="$env:ZTM_TEST_ROOT\integration.json"
+$backup="$env:ZTM_TEST_ROOT\Zed.original.exe"
+$editor="$env:ZTM_TEST_ROOT\versions\$((Read-State).current.directory)\app\Zed.exe"
+if((Get-FileHash $official).Hash -ne (Get-FileHash $editor).Hash -or (Get-FileHash $backup).Hash -ne $originalHash){throw 'In-place install mismatch'}
+if((Get-Content $marker -Raw|ConvertFrom-Json).slot -ne (Read-State).current.directory){throw 'Wrong integration slot'}
+$held=[IO.File]::Open($official,'Open','Read','Read')
+try {
+    Invoke-Client rollback
+    if(!(Test-Path "$env:ZTM_TEST_ROOT\pending")){throw 'Did not defer while editor was locked'}
+}finally{$held.Dispose()}
+Invoke-Client finish
+if((Test-Path "$env:ZTM_TEST_ROOT\pending") -or (Get-Content $marker -Raw|ConvertFrom-Json).slot -ne (Read-State).previous.directory){throw 'Failed to finish pending update'}
+Copy-Item -LiteralPath $official -Destination "$official.save"
+Copy-Item -LiteralPath "$files\Zed-Typst-Manager.exe" -Destination $official -Force
+$unknown=(Get-FileHash $official).Hash
+Invoke-Client official 1
+if((Get-FileHash $official).Hash -ne $unknown){throw 'Unexpected overwrite of independently updated Zed'}
+Copy-Item -LiteralPath "$official.save" -Destination $official -Force
+Invoke-Client official
+if((Get-FileHash $official).Hash -ne $originalHash -or (Test-Path $marker) -or (Read-State).tabs){throw 'Original program not restored'}
+Invoke-Client tabs
+if((Get-FileHash $profile).Hash -ne $settings){throw 'Changed settings during mode switch'}
+Write-Output 'PASS specific releases, deferred activation, external-change protection, exact restoration'
 
 # Upgrading an older installation creates missing links only once. Opening
 # Manager directly or via its Start menu entry must show the management UI.
@@ -138,6 +202,8 @@ $legacy='[{"context":"Editor && extension == typ","bindings":{"ctrl-k v":"typst:
 $custom='[{"context":"Editor","bindings":{"f8":"editor::GoToDiagnostic"}}]'
 [IO.File]::WriteAllText($keys,$legacy)
 foreach($mode in 'default','manager'){
+    if($mode -eq 'default'){[IO.File]::WriteAllText("$env:ZTM_TEST_ROOT\language","ja")}
+    else{[IO.File]::WriteAllText("$env:ZTM_TEST_ROOT\language","en")}
     $params=@{FilePath=$exe;WindowStyle='Hidden';PassThru=$true}
     if($mode -eq 'manager'){$params.ArgumentList='--manager'}
     $ui=Start-Process @params
@@ -157,8 +223,28 @@ Write-Output 'PASS upgrade from Typst-only shortcuts and preservation of custom 
 if($linkHash -ne (Get-FileHash -LiteralPath $editorLink).Hash){throw 'Changed existing shortcut'}
 Write-Output 'PASS both Manager entries and one-time migration'
 
+# Check the opt-in fresh install, with only a Manager link and an existing editor.
+$installed="$env:ZTM_TEST_ROOT\state.json"
+$env:ZTM_TEST_ROOT="$test\first-install"
+$fixture=(New-Item -ItemType Directory "$env:ZTM_TEST_ROOT\Programs\Zed").FullName+'\Zed.exe'
+Copy-Item -LiteralPath $exe -Destination $fixture
+Invoke-Client install-here
+if(!(Test-Path "$env:ZTM_TEST_ROOT\integration.json") -or (Test-Path "$env:ZTM_TEST_ROOT\Desktop\Zed Typst.lnk") -or
+    !(Test-Path "$env:ZTM_TEST_ROOT\Programs\Zed Typst Manager.lnk")){throw 'Unexpected first-install shortcuts'}
+Invoke-Client official
+if((Get-FileHash $fixture).Hash -ne $originalHash){throw 'First-install restoration mismatch'}
+$env:ZTM_TEST_ZIP="$files\Zed-Typst-Windows-x64.zip"
+$env:ZTM_TEST_UPDATE=$null
+Set-Feed $tag
+Invoke-Client "select-$tag"
+$picked=Read-State
+if(!$picked.usePrevious -or $picked.previous.tag -ne $tag -or $picked.current.tag -ne $newTag -or $picked.auto){throw 'Newly downloaded old release replaced the controller'}
+Invoke-Client rollback
+if((Read-State).usePrevious){throw 'Could not return to latest controller'}
+Write-Output 'PASS first-install restore and download of a previously uninstalled version'
+
 # Exercise a real window, with a separate empty profile and no network access.
-$env:ZTM_LAYOUT_STATE="$env:ZTM_TEST_ROOT\state.json"
+$env:ZTM_LAYOUT_STATE=$installed
 $env:ZTM_TEST_ROOT=(New-Item -ItemType Directory -Path "$test\layout").FullName
 $env:ZTM_CAPTURE=$null
 $window=Start-Process -FilePath $exe -WindowStyle Hidden -PassThru

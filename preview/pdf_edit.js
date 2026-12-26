@@ -5,9 +5,14 @@ const form = el("form"), field = el("input"), save = el("#save"), status = el("#
 const back = el("#back"), forward = el("#forward");
 const hint = "本文をクリック、または直したい部分をドラッグ";
 let api, pdf, number = 1, serial = 0, original, saving = false, drawing = false, timer;
-let pending = null;
+let pending = null, lineHint = null, equation = null;
 function send(value) {
-    window.ipc.postMessage(JSON.stringify([++serial, number, original, value]));
+    const message = JSON.stringify([++serial, number, original, value, lineHint, equation]);
+    if (new TextEncoder().encode(message).length > 16384) {
+        window.pdfReply(serial, false, "選択範囲が長すぎます。短い範囲を選んでください。");
+        return;
+    }
+    window.ipc.postMessage(message);
 }
 function close() {
     if (saving) return;
@@ -17,16 +22,27 @@ function close() {
     status.textContent = hint;
     getSelection().removeAllRanges();
 }
-function edit(run, event) {
+function edit(run, event, parts) {
     if (drawing || saving || pending || !form.hidden) return;
     const selection = getSelection();
+    equation = run.dataset.equation ? Number(run.dataset.equation) : null;
+    if (equation !== null) {
+        pending = {run};
+        original = "";
+        lineHint = null;
+        status.textContent = "式（" + equation + "）を確認中…";
+        send(null);
+        return;
+    }
     const selected = !selection.isCollapsed && runs.contains(selection.anchorNode)
         && runs.contains(selection.focusNode);
     original = (selected ? selection.toString() : run.textContent).trim();
-    if (!original || original.includes("\n")) {
+    if (!original || original.includes("\n") || (selected &&
+        (!run.contains(selection.anchorNode) || !run.contains(selection.focusNode)))) {
         status.textContent = "1行の中で選択してください。";
         return;
     }
+    lineHint = selected && original !== run.textContent.trim() ? run.textContent.trim() : null;
     // A generated citation can share the baseline with its sentence. Retry
     // only the literal prefix, never a drag selection or the citation itself.
     let prefix = null;
@@ -38,6 +54,14 @@ function edit(run, event) {
         if (event.clientX < range.getBoundingClientRect().left) {
             prefix = original.slice(0, citation.index).trimEnd();
         }
+    }
+    // Equations and emphasis can split a sentence into several fonts. If
+    // the whole line is not source text, try only the part under the click.
+    if (!selected && !prefix && parts.length > 1) {
+        const rect = run.getBoundingClientRect();
+        const x = (event.clientX - rect.left) * parts.at(-1).end / rect.width;
+        const part = parts.find(item => item.start <= x && x < item.end)?.text.trim();
+        if (part && part !== original && Array.from(part).length >= 3) prefix = part;
     }
     pending = {run, prefix};
     status.textContent = "原稿を確認中…";
@@ -71,7 +95,8 @@ window.pdfReply = (id, ok, message, literal) => {
     form.hidden = false;
     form.style.top = Math.max(0, rect.top - bounds.top - 9) + "px";
     form.style.left = Math.max(0, Math.min(bounds.width - form.offsetWidth, rect.left - bounds.left - 8)) + "px";
-    status.textContent = "";
+    status.textContent = equation === null ? "" : "Typst 記法で編集（$ は不要）";
+    field.setAttribute("aria-label", equation === null ? "PDFの本文" : "Typstの数式");
     el("#target").textContent = message;
     field.disabled = false;
     form.scrollIntoView({block:"nearest"});
@@ -89,7 +114,7 @@ form.onsubmit = e => {
 el("#cancel").onclick = close;
 document.addEventListener("keydown", e => { if (e.key === "Escape" && !e.isComposing) close(); });
 function fail(e) {
-    status.textContent = "PDF を開けませんでした。Refresh で再試行してください。";
+    status.textContent = "PDF を開けませんでした。Tools → Refresh で再試行してください。";
     console.error(e);
 }
 async function draw(pageNumber) {
@@ -109,22 +134,47 @@ async function draw(pageNumber) {
         const ctx = canvas.getContext("2d", {alpha:false});
         await page.render({canvasContext:ctx, viewport, transform:[ratio,0,0,ratio,0,0]}).promise;
         const content = await page.getTextContent();
-        const lines = [];
+        const lines = [], labels = [];
         for (const item of content.items) {
             if (!item.str || item.dir === "ttb") continue;
             const [a,b,c,d,x,y] = api.Util.transform(viewport.transform, item.transform);
             if (a <= 0 || Math.abs(b) > 0.01 || Math.abs(c) > 0.01) continue;
             const h = Math.abs(d), w = item.width * scale;
             if (!h || !w) continue;
+            // Typst's grid puts the equation number at the right margin.
+            // Match the whole band, including separately rendered subscripts.
+            const label = item.str.trim().match(/^[（(]([0-9]{1,6})[）)]$/);
+            if (label && x > viewport.width * .64) {
+                labels.push({n:label[1],x,mid:y-h*.36,h});
+            }
             const last = lines.at(-1);
             const gap = last ? x - (last.x + last.width) : Infinity;
             if (last && !last.end && Math.abs(y-last.y) < h*.15 && gap >= -h*.12 && gap < h*.65) {
-                if (gap > h*.17 && !/\s$/.test(last.text) && !/^\s/.test(item.str)) last.text += " ";
-                last.text += item.str;
+                const space = gap > h*.17 && !/\s$/.test(last.text) && !/^\s/.test(item.str) ? " " : "";
+                last.text += space + item.str;
                 last.width = x + w - last.x;
+                const part = last.parts.at(-1);
+                if (item.fontName === part.font) {
+                    part.text += space + item.str;
+                    part.end = last.width;
+                } else {
+                    last.parts.push({start:x-last.x,end:last.width,text:item.str,font:item.fontName});
+                }
                 last.end = item.hasEOL;
             } else {
-                lines.push({x, y, width:w, h, text:item.str, end:item.hasEOL});
+                lines.push({x, y, width:w, h, text:item.str, end:item.hasEOL,
+                    parts:[{start:0,end:w,text:item.str,font:item.fontName}]});
+            }
+        }
+        for (const label of labels) {
+            const band = lines.filter(l => Math.abs(l.y-l.h*.36-label.mid) <= label.h*.64
+                && l.x <= label.x + label.h*.2);
+            // Require a separate expression before the number. The host will
+            // additionally require a unique, literal #eq call in the sources.
+            if (!band.some(l=>l.x < label.x - label.h*3)
+                || !band.some(l=>/[=+→←⇌≃∝−×∑∫]/u.test(l.text) || l.h < label.h*.88)) continue;
+            for (const line of band) {
+                line.equation = line.equation === undefined ? label.n : null;
             }
         }
         const frag = document.createDocumentFragment();
@@ -133,11 +183,15 @@ async function draw(pageNumber) {
             const span = document.createElement("span");
             span.className = "run";
             span.textContent = line.text;
+            if (line.equation) {
+                span.dataset.equation = line.equation;
+                span.title = "式（" + line.equation + "）を編集";
+            }
             ctx.font = line.h + "px serif";
             const sx = line.width / Math.max(1, ctx.measureText(line.text).width);
             Object.assign(span.style, {left:line.x+"px", top:(line.y-line.h*.88)+"px",
                 fontSize:line.h+"px", transform:"scaleX("+sx+")"});
-            span.onmouseup = event => { if (event.button === 0) edit(span, event); };
+            span.onmouseup = event => { if (event.button === 0) edit(span, event, line.parts); };
             frag.appendChild(span);
         }
         runs.appendChild(frag);

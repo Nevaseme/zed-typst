@@ -16,7 +16,7 @@ foreach($assembly in 'System.Windows.Forms','System.Drawing','System.Web.Extensi
     $opts+="/reference:$assembly.dll"
 }
 if($Test){$opts+='/define:TEST'}
-& $compiler @opts "$root\manager\Feed.cs" "$root\manager\Manager.cs" "$root\manager\MainForm.cs"
+& $compiler @opts "$root\manager\Feed.cs" "$root\manager\Manager.cs" "$root\manager\MainForm.cs" "$root\manager\Integration.cs" "$root\manager\I18n.cs" "$root\manager\Versions.cs"
 if($LASTEXITCODE){throw 'Manager build failed'}
 if(!$Test -and [Text.Encoding]::Unicode.GetString([IO.File]::ReadAllBytes($exe)).Contains('ZTM_TEST_')){throw 'Test environment support leaked into release'}
 Get-Item -LiteralPath $exe|Select-Object Name,Length

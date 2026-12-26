@@ -1,16 +1,48 @@
 # Zed Typst
 
-[Zed-Typst-Manager.exe をダウンロード](https://github.com/Nevaseme/zed-typst/releases/latest/download/Zed-Typst-Manager.exe) ・ Windows x64 ・ コード署名なし
+English · [日本語](README.ja.md)
 
-1. `Zed-Typst-Manager.exe` を開いて「インストール」を押します（約 144 MB）。
-2. デスクトップの **Zed Typst** をダブルクリックし、Typst（`.typ`）または Markdown（`.md`、`.markdown` など）を開きます。信頼できる原稿に限り「Trust and Continue」を選んでください。
-3. 原稿で **F8** または **Ctrl+K → V** を押すと、右側にプレビューが開きます。複数ファイルの Typst 原稿では親ファイルから開いてください。
+[Download Zed-Typst-Manager.exe](https://github.com/Nevaseme/zed-typst/releases/latest/download/Zed-Typst-Manager.exe) · Windows x64 · Unsigned
+
+1. Open Manager and choose **Install**. To use your existing Zed shortcut, close Zed and select **Install in existing Zed** first. Read [how to restore Zed](#using-your-existing-zed-installation) before confirming.
+2. Open **Zed Typst** from the desktop, or **Zed** if you chose the existing installation. Open a Typst or Markdown file. Choose **Trust and Continue** only for projects you trust.
+3. Press **F8** or **Ctrl+K → V** to preview the document on the right. For a multi-file Typst project, start from the main file.
+
+## Typst
+
+**Window** opens the preview in its own window. **Dock** or closing that window returns it to a tab. **Tools** shows additional commands.
+
+| Mode | Updates | How to use it |
+| --- | --- | --- |
+| Live | As you type | Click text to jump to the source. Turn off **Follow** to stop tracking cursor movements. |
+| PDF | On save | Click inside the PDF and press Ctrl+F to search. |
+| Edit PDF | On save | Click text or drag across a phrase to correct the source. |
+| Draft | On save | Uses placeholders for images and supported CeTZ and Fletcher figures. Check pagination in PDF mode. |
+| Low RAM | On save | Displays one page at a time. Use ‹ and › to turn pages. Return to Live to resume Tinymist completions and diagnostics. |
+
+Choose **Ctrl+, → General → Zed Typst** in the editor or **More → Preview features** in Manager to hide individual modes. Edit PDF, Draft and Low RAM are visible by default. Return to the editor after changing settings. An active Low RAM session retains its exit control.
+
+With Follow on, a Live preview hidden behind another tab in the same pane pauses after two minutes. It resumes when you return. This does not pause detached windows or PDF editing. Use **Tools → Refresh** to rebuild previews after external data changes.
+
+### Correcting text and equations
+
+1. Save the source and open **Edit PDF**. Click the text or select a phrase on one line. Check the highlighted source and the file and line number.
+2. Edit the text and click **原稿に反映して保存** to save the corresponding `.typ` and regenerate the PDF. To undo, press **Ctrl+Z** in the source and save. **Save PDF** exports a PDF.
+3. For a numbered equation such as `#eq(1, $ a_1 arrow.r b $)` with a right-hand number, click a character in the formula. Edit the Typst expression inside the dollar signs. Leave out both dollar signs.
+
+This works with the main source and supported literal includes. External PDFs are unsupported. If text is ambiguous, include more surrounding words or select a shorter span without generated labels. Edit other equations, duplicate equation numbers, generated content, images and code in the source.
+
+### Tables, images and headings
+
+- **Table** imports CSV, TSV and pasted spreadsheet cells. Edit the table and choose **原稿に挿入** to insert it.
+- **Image** creates a PNG or JPEG copy in the project. Choose a width and format, then **別名で保存して挿入**.
+- **Outline** searches saved headings, including chapters referenced by literal includes. Press Enter to jump.
+
+If the insertion point changes, the table or image markup goes to the clipboard.
 
 ## Markdown
 
-保存前の編集もプレビューに反映されます。本文をクリックすると原稿の対応箇所に移ります。
-
-文中の数式は `$E=mc^2$`、独立した数式は次のように書けます。`math` コードブロックも使えます。
+The preview follows unsaved changes. Click the preview to jump back. Write inline math as `$E=mc^2$`, use a fenced `math` block or put display math between double dollar signs.
 
 ```md
 $$
@@ -18,58 +50,31 @@ $$
 $$
 ```
 
-数式は RaTeX で描画します。KaTeX とは対応する命令に差があります。入力途中の式や、サイズ・数の上限を超えた式は原文を表示します。ドル記号をそのまま表示するには `\$` と書きます。
+RaTeX renders the math. Some KaTeX commands differ. Incomplete or oversized expressions and formulas beyond the rendering limit appear as source. Use `\$` for a literal dollar sign.
 
-## Typst
+## Manager and updates
 
-**Window** で別ウィンドウに移し、**Dock** または別ウィンドウの閉じるボタンでタブに戻せます。
+**Zed Typst** opens the editor. **Zed Typst Manager** opens settings and updates. After installation you can delete the downloaded installer. Open Manager from Start. **More → Create desktop shortcut** adds an editor shortcut. English is the default. Use **日本語** before installation or **More → 日本語** afterwards to change language.
 
-| 表示 | 更新 | 操作 |
-| --- | --- | --- |
-| Live | 入力中 | 文字をクリックして原稿に移動。Follow をオフにするとカーソルの追従だけが止まります。 |
-| PDF | 保存時 | PDF 内をクリックして Ctrl+F、または虫眼鏡で検索します。 |
-| Draft | 保存時 | 画像や CeTZ・Fletcher の図を枠で代用します。改ページや寸法は PDF で確認してください。 |
-| Low RAM | 保存時 | 1 ページずつ表示します。‹ と › で移動します。Tinymist の補完と診断は Live に戻すと再開します。 |
+The title bar shows the Manager version. **Zed** indicates the upstream editor version, followed by the release number. When enabled, automatic updates check at launch and roughly every six hours while Manager or the managed editor is running. Checks within six hours of the last one are skipped. Reopen the editor to use an update. Compatible releases can reuse verified local files and download only the changes.
 
-PDF・Draft・Low RAM は保存済みのファイルを使います。動的にパスを組み立てる原稿などでは、Draft で図を省略できない場合があります。外部で更新したデータが反映されない場合は **Refresh** で再生成してください。
+- **More → Choose version** lists verified stable releases from GitHub. **Previous version** switches between the two local versions. Selecting an older editor retains the newer Manager. Both commands pause automatic updates. Tick the box again to resume.
+- For a separate installation, **Switch to official Zed** redirects the managed shortcut to the installed official Zed and pauses updates. **Switch to Zed Typst** reverses this. Open windows, documents and settings are preserved.
 
-### PDF 上で本文を修正する
+### Using your existing Zed installation
 
-1. 原稿を保存し、**PDF → Edit** を押します。
-2. 本文をクリックするか、直す部分をドラッグします。入力欄に表示されるファイル名・行番号と、左の原稿で選択された箇所を確認します。
-3. 書き直して **原稿に反映して保存** を押すと、該当する `.typ` を保存して PDF を再生成します。取り消すには原稿で **Ctrl+Z** を押して保存します。
-4. **Save PDF** で保存済みの原稿から PDF を書き出せます。
+Manager supports `%LOCALAPPDATA%\Programs\Zed\Zed.exe`. If Manager is already installed, close Zed and choose **More → Install in existing Zed**.
 
-親原稿と、ファイル名を直接指定した `#include` などで読み込んだ章が対象です。外部の PDF ファイルは編集できません。
+After confirmation, Manager checks the publisher, backs up the signed executable to `%LOCALAPPDATA%\ZedTypst\Zed.original.exe` and puts unsigned Zed Typst in its place. Your original shortcut opens Zed Typst. Settings and extensions use a separate profile.
 
-- 「原稿の本文と一致しません」と出たら、数式や引用番号を避け、同じ行の本文だけをドラッグしてください。
-- 同じ文字列が複数ある場合は、前後を含めて 1 か所に絞ってください。日本語と英数字の間の空白は照合時に区別しません。入力欄には原稿の空白をそのまま表示します。
-- 数式、コード、画像、関数が生成した文字は原稿側で修正してください。
+Close Zed and use **More → Restore official Zed** before reinstalling or independently updating official Zed, deleting Manager or choosing a release older than Manager 2.3.0. Manager refuses to overwrite unexpected changes to the executable or backup. Older releases can run as separate installations.
 
-### 表・画像・見出し
+## Removal
 
-- **Table** で CSV・TSV を開くか、Excel から Ctrl+V で貼り付けます。表を編集して「原稿に挿入」を押します。
-- **Image** で幅と形式を選び、変換前後の容量を確認します。「別名で保存して挿入」でプロジェクト内に PNG・JPEG のコピーを作成します。
-- **Outline** で保存済みの見出しを検索し、Enter で移動します。ファイル名を直接指定した `#include` の章も対象です。
+**Restore official Zed first if you used the existing installation.** Deleting the Manager folder also deletes the backup.
 
-編集中の位置が変わった場合、表や画像の挿入コードはクリップボードに入ります。
+Close the editor and Manager. Save any documents or settings you need, then remove `%LOCALAPPDATA%\ZedTypst` and the Zed Typst shortcuts. The folder includes the sample document, settings and the saved-preview cache in `pdf-cache`. To clear the cache alone, close the editor and delete only that subfolder.
 
-## 起動と更新
+[Releases](https://github.com/Nevaseme/zed-typst/releases) · [Build and licenses](BUILDING.md) · [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)
 
-- **Zed Typst** はエディタを直接開きます。デスクトップとスタートメニューから起動できます。
-- **Zed Typst Manager** は管理画面を開きます。スタートメニューか、ダウンロードした `Zed-Typst-Manager.exe` から起動できます。
-- インストール後は、ダウンロードフォルダーの `Zed-Typst-Manager.exe` を削除できます。
-- デスクトップのアイコンを削除した場合は、Manager の「その他」→「エディタのショートカットを作成」で戻せます。
-- タイトルバーの **Manager** は管理アプリのバージョンです。**Zed 本体** はエディタのベースに使った Zed のバージョンです。
-- Manager またはショートカットからの起動時に、前回の確認から6時間以上経っていれば更新を確認します。更新は次の起動から有効です。
-- 「その他」→「前の版に戻す」で自動更新も一時停止します。公式 Zed がインストール済みなら「その他」から切り替えられます。
-
-## 削除
-
-保存済み原稿のプレビューは `%LOCALAPPDATA%\ZedTypst\pdf-cache` に残ります。別のプレビューを生成するときに古いものから整理します。エディタを終了してこのフォルダーを削除すると、キャッシュをすべて消せます。
-
-Zed Typst と Manager を終了し、必要な原稿や設定を退避してから `%LOCALAPPDATA%\ZedTypst` と、デスクトップおよびスタートメニューのショートカットを削除します。このフォルダーにはサンプル原稿と専用の設定が含まれます。
-
-[リリース](https://github.com/Nevaseme/zed-typst/releases) ・ [ビルドとライセンス](BUILDING.md) ・ [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)
-
-Zed Industries とは独立したプロジェクトです。
+This project is independent of Zed Industries.
