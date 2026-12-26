@@ -79,7 +79,7 @@ for fn in ("editor-sources.zip","dependency-sources.zip"):
         require(z.testzip() is None,"Damaged "+fn)
         if fn.startswith("editor"):
             require(hashlib.sha256(z.read("editor/Cargo.lock")).hexdigest()==build["cargoLockSha256"],"Lock mismatch")
-            modules=["editor/crates/zed/src/"+f for f in ("typst_preview.rs","typst_tools.rs","pdf_edit.rs","pdf_source.rs")]
+            modules=["editor/crates/zed/src/"+f for f in ("typst_preview.rs","typst_tools.rs","pdf_edit.rs","pdf_source.rs","live_pages.rs","live_preview.rs")]
             modules+=["editor/crates/settings_ui/src/typst_features.rs"]
             modules+=["editor/crates/markdown/src/"+f for f in ("markdown_math.rs","math_delimiters.rs","math_raster.rs")]
             for name in modules:

@@ -20,6 +20,8 @@ English · [日本語](README.ja.md)
 | Draft | On save | Uses placeholders for images and supported CeTZ and Fletcher figures. Check pagination in PDF mode. |
 | Low RAM | On save | Displays one page at a time. Use ‹ and › to turn pages. Return to Live to resume Tinymist completions and diagnostics. |
 
+Live draws pages in Rust with GPUI. To select or copy text, follow links, or check a page that looks different, choose **Tools → Web preview**. Choose **Tools → Native preview** to switch back. PDF, Edit PDF and Draft still use WebView2.
+
 Choose **Ctrl+, → General → Zed Typst** in the editor or **More → Preview features** in Manager to hide individual modes. Edit PDF, Draft and Low RAM are visible by default. Return to the editor after changing settings. An active Low RAM session retains its exit control.
 
 With Follow on, a Live preview hidden behind another tab in the same pane pauses after two minutes. It resumes when you return. This does not pause detached windows or PDF editing. Use **Tools → Refresh** to rebuild previews after external data changes.

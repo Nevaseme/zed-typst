@@ -119,6 +119,11 @@ if((Get-FileHash -LiteralPath $tool).Hash -ne (Get-FileHash -LiteralPath "$base\
 }
 if(!(Test-Path -LiteralPath "$env:ZTM_TEST_ROOT\versions\$first\runtime\tinymist.exe")){throw 'Missing bundled compiler'}
 Write-Output 'PASS installed preview tools and Tinymist'
+# Node is a test driver only. The installed preview talks to Tinymist in Rust.
+if((Get-Command node -ErrorAction SilentlyContinue) -and (node -p 'typeof WebSocket') -eq 'function'){
+    node "$PSScriptRoot\Live.cjs" "$env:ZTM_TEST_ROOT\versions\$first\runtime\tinymist.exe"
+    if($LASTEXITCODE){throw 'Live preview protocol failed'}
+}else{Write-Output 'Live protocol test needs Node with WebSocket support'}
 foreach($file in 'pdf_edit.html','pdf_edit.js','zoom.js'){
     $installed="$env:ZTM_TEST_ROOT\versions\$first\app\preview-v2\$file"
     if((Get-FileHash -LiteralPath $installed).Hash -ne (Get-FileHash -LiteralPath "$base\preview\$file").Hash){
@@ -282,7 +287,7 @@ $installed="$env:ZTM_TEST_ROOT\state.json"
 $env:ZTM_TEST_ROOT="$test\first-install"
 $fixture=(New-Item -ItemType Directory "$env:ZTM_TEST_ROOT.official\Programs\Zed").FullName+'\Zed.exe'
 Copy-Item -LiteralPath $exe -Destination $fixture
-$destination="$test\日本語のテスト Zed"
+$destination="$test\日本語のテスト 🔬 Zed"
 Invoke-Client install-here 0 $destination
 $selected=Read-State
 $record="$($env:ZTM_TEST_ROOT)Recovery\integration.json"
@@ -290,8 +295,24 @@ if(!(Test-Path $record) -or (Test-Path "$env:ZTM_TEST_ROOT\Zed.original.exe")){t
 if($selected.installDir -ne $destination -or !(Test-Path "$destination\versions\$($selected.current.directory)\app\Zed.exe") -or
     !(Test-Path "$destination\runtime\0.15.14\tinymist.exe") -or (Test-Path "$env:ZTM_TEST_ROOT\versions") -or
     !(Test-Path "$env:ZTM_TEST_ROOT\data\config\settings.json")){throw 'Custom install path not honored'}
-$managed=$shell.CreateShortcut("$env:ZTM_TEST_ROOT\Programs\Zed Typst Manager.lnk")
-if($managed.TargetPath -ne "$destination\Zed-Typst-Manager.exe"){throw 'Wrong custom Manager shortcut'}
+function Assert-ManagerLink {
+    $folder="$env:ZTM_TEST_ROOT\Programs"
+    $name='Zed Typst Manager.lnk'
+    if(!(Test-Path -LiteralPath "$folder\$name" -PathType Leaf)){
+        Get-Content "$env:ZTM_TEST_ROOT\manager.log" -Tail 8 -ErrorAction SilentlyContinue
+        throw 'Missing custom Manager shortcut'
+    }
+    # Inspect the saved file through the Windows Shell, including Unicode paths.
+    $desktop=New-Object -ComObject Shell.Application
+    $managed=$desktop.Namespace($folder).ParseName($name).GetLink
+    $expected="$destination\Zed-Typst-Manager.exe"
+    if($managed.Path -ne $expected -or $managed.Arguments -cne '--manager' -or
+       $managed.WorkingDirectory -ne $destination -or !(Test-Path -LiteralPath $managed.Path -PathType Leaf)){
+        throw "Wrong custom Manager shortcut. Expected '$expected' --manager in '$destination'. Got '$($managed.Path)' '$($managed.Arguments)' in '$($managed.WorkingDirectory)'."
+    }
+    Write-Output 'PASS Unicode Manager target, --manager and working directory'
+}
+Assert-ManagerLink
 Invoke-Client install 1
 if((Read-State).installDir -ne $destination){throw 'Reopening Setup relocated the installation'}
 if(!(Test-Path "$env:ZTM_TEST_ROOT\integration.json") -or (Test-Path "$env:ZTM_TEST_ROOT\Desktop\Zed Typst.lnk") -or
@@ -309,6 +330,7 @@ Invoke-Client setup-repair
 Assert-SingleManager
 $env:ZTM_TEST_ZIP=$savedZip
 if(!(Test-Path "$destination\Zed-Typst-Manager.exe") -or (Read-State).current.directory -ne $selected.current.directory){throw 'Manager-only recovery failed'}
+Assert-ManagerLink
 # Restoring the original editor must work offline with no Manager.
 Rename-Item -LiteralPath "$destination\Zed-Typst-Manager.exe" -NewName 'Launcher.hidden'
 $process=Start-Process -FilePath $setup -ArgumentList '--test-restore' -WindowStyle Hidden -Wait -PassThru
@@ -316,6 +338,7 @@ if($process.ExitCode){throw 'Setup failed to restore without Manager'}
 if((Get-FileHash $fixture).Hash -ne $originalHash){throw 'First-install restoration mismatch'}
 Invoke-Client setup-repair
 Assert-SingleManager
+Assert-ManagerLink
 $env:ZTM_TEST_ZIP="$files\Zed-Typst-Windows-x64.zip"
 $env:ZTM_TEST_UPDATE=$null
 Set-Feed $tag

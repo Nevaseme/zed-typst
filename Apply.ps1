@@ -30,6 +30,10 @@ $lf = [string][char]10
 $manifest = Read-Original 'crates/zed/Cargo.toml'
 $deps = @'
 lsp.workspace = true
+async-tungstenite.workspace = true
+base64.workspace = true
+image.workspace = true
+resvg = { version = "=0.49.0", default-features = false, features = ["raster-images"] }
 raw-window-handle = "0.6"
 typst-syntax = "=0.15.1"
 wry = { version = "=0.57.1", default-features = false }
@@ -67,7 +71,7 @@ git -C $Source apply $mathPatch
 if ($LASTEXITCODE) { throw 'Could not apply Markdown preview patch' }
 foreach ($module in @('zed','markdown')) {
     $names = if ($module -eq 'zed') {
-        'pdf_edit.rs','pdf_source.rs'
+        'pdf_edit.rs','pdf_source.rs','live_preview.rs','live_pages.rs'
     } else {
         'markdown_math.rs','math_raster.rs','math_delimiters.rs'
     }

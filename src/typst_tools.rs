@@ -205,6 +205,7 @@ fn tools_init(cx: &mut App) {
             };
         }
         preview_action!(TogglePreviewWindow, Preview::float);
+        preview_action!(TogglePreviewRenderer, Preview::toggle_renderer);
         preview_action!(PreviewPdf, |v: &mut Preview, w, c| v.switch(
             Mode::Pdf,
             w,
@@ -249,6 +250,7 @@ impl Render for PrintedPage {
 }
 
 struct Floating {
+    live: Option<Entity<Live>>,
     surface: Option<Rc<Surface>>,
     raster: Option<Entity<PrintedPage>>,
     home: isize,
@@ -256,6 +258,9 @@ struct Floating {
 
 impl Render for Floating {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        if let Some(live) = &self.live {
+            return v_flex().size_full().child(live.clone()).into_any_element();
+        }
         let surface = self.surface.clone();
         if let Some(page) = &self.raster {
             return v_flex().size_full().child(page.clone()).into_any_element();
@@ -278,7 +283,7 @@ impl Render for Floating {
 }
 
 impl Preview {
-    fn clear_page(&mut self, cx: &mut Context<Self>) {
+    fn clear_page(&mut self, cx: &mut App) {
         self.raster = None;
         if let Some(handle) = self.floating {
             handle
@@ -366,6 +371,7 @@ impl Preview {
             });
             cx.new(|_| Floating {
                 home,
+                live: None,
                 surface: None,
                 raster: None,
             })
@@ -384,6 +390,7 @@ impl Preview {
                     let moved = handle
                         .update(cx, |f, w, cx| {
                             f.raster = p.raster.clone();
+                            f.live = p.live.clone();
                             cx.notify();
                             if let Some(surface) = p.surface.clone() {
                                 surface.hide();
@@ -461,8 +468,8 @@ impl Preview {
                     .toggle_state(self.follow)
                     .on_click(cx.listener(|p, _, _, cx| p.toggle(cx))),
                 )
-                .child(Button::new("out", "−").on_click(cx.listener(|p, _, _, _| p.zoom(-1))))
-                .child(Button::new("in", "+").on_click(cx.listener(|p, _, _, _| p.zoom(1))));
+                .child(Button::new("out", "−").on_click(cx.listener(|p, _, _, cx| p.zoom(-1, cx))))
+                .child(Button::new("in", "+").on_click(cx.listener(|p, _, _, cx| p.zoom(1, cx))));
         }
         if matches!(self.mode, Mode::Pdf | Mode::Edit) {
             row = row.child(
@@ -522,6 +529,19 @@ impl Preview {
             Button::new("refresh", "Refresh")
                 .on_click(cx.listener(|p, _, win, cx| p.restart(win, cx))),
         );
+        if self.mode == Mode::Live {
+            row = row.child(
+                Button::new(
+                    "renderer",
+                    if self.web {
+                        "Native preview"
+                    } else {
+                        "Web preview"
+                    },
+                )
+                .on_click(cx.listener(|p, _, w, cx| p.toggle_renderer(w, cx))),
+            );
+        }
         if self.features[2] || self.light.is_some() {
             row = row.child(
                 Button::new(
@@ -656,7 +676,6 @@ impl Preview {
         }
         if self.mode == Mode::Page || mode == Mode::Page {
             self.stop(cx);
-            self.clear_page(cx);
             if mode != Mode::Page {
                 self.resume(cx);
             }
@@ -664,6 +683,7 @@ impl Preview {
         if mode == Mode::Edit {
             self.page = 1;
         }
+        self.clear_live(cx);
         self.mode = mode;
         self.generation = 0;
         self.pdf_note = None;

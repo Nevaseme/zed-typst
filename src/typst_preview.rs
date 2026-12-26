@@ -25,6 +25,12 @@ use util::ResultExt as _;
 use workspace::{Workspace, item::Item};
 use wry::{MemoryUsageLevel, WebViewExtWindows};
 
+#[path = "live_pages.rs"]
+mod live_pages;
+#[path = "live_preview.rs"]
+mod live_preview;
+use live_preview::Live;
+
 actions!(
     typst,
     [
@@ -32,6 +38,8 @@ actions!(
         OpenPreviewToTheSide,
         /// Toggle source cursor tracking in this workspace's Typst preview.
         TogglePreviewSync,
+        /// Switch Live between native drawing and Tinymist's web interface.
+        TogglePreviewRenderer,
         /// Start a fresh preview using the current Tinymist server.
         RefreshPreview,
         /// Move the existing preview to a separate window, or dock it.
@@ -316,7 +324,7 @@ struct Session {
 }
 
 impl Session {
-    async fn start(&self, path: PathBuf) -> Result<u16> {
+    async fn start(&self, path: PathBuf, web: bool) -> Result<u16> {
         let result = command(
             &self.server,
             "tinymist.doStartPreview",
@@ -332,9 +340,14 @@ impl Session {
         )
         .await?
         .context("Tinymist returned no preview address")?;
-        let port = result["staticServerPort"]
+        let (primary, alternate) = if web {
+            ("staticServerPort", "dataPlanePort")
+        } else {
+            ("dataPlanePort", "staticServerPort")
+        };
+        let port = result[primary]
             .as_u64()
-            .or_else(|| result["dataPlanePort"].as_u64())
+            .or_else(|| result[alternate].as_u64())
             .and_then(|n| u16::try_from(n).ok())
             .context("Invalid Tinymist preview address")?;
         ensure!(port != 0, "Missing Tinymist preview port");
@@ -504,6 +517,8 @@ struct Preview {
     features: [bool; 3],
     session: Option<Session>,
     surface: Option<Rc<Surface>>,
+    live: Option<Entity<Live>>,
+    web: bool,
     generation: u64,
     status: SharedString,
     failed: bool,
@@ -545,6 +560,8 @@ impl Preview {
             features: settings_ui::typst_features::enabled(),
             session: None,
             surface: None,
+            live: None,
+            web: false,
             generation: 0,
             status: "".into(),
             failed: false,
@@ -570,7 +587,7 @@ impl Preview {
             }
         })
         .detach();
-        cx.subscribe_in(&workspace, window, |this, ws, event: &workspace::Event, window,cx| {
+        cx.subscribe_in(&workspace, window, |this, ws, event: &workspace::Event, window, cx| {
             if matches!(event, workspace::Event::ActiveItemChanged)
                 // Avoid act_as here: when this preview itself becomes active,
                 // that fallback would re-borrow it inside its own event handler.
@@ -616,6 +633,23 @@ impl Preview {
                     this.restart(window, cx);
                 }
                 project::Event::LanguageServerShowDocument(request) if request.take_focus => {
+                    if request.selection.is_some()
+                        && request.uri.as_str().ends_with(".typ")
+                        && this
+                            .live
+                            .as_ref()
+                            .is_some_and(|v| v.update(cx, |v, _| v.take_click()))
+                    {
+                        this.sync_task = None;
+                        this.reverse_jump = Some(Instant::now());
+                        if this.floating.is_some() {
+                            window.activate_window();
+                        }
+                        if let Some(editor) = this.editor.upgrade() {
+                            window.focus(&editor.focus_handle(cx), cx);
+                        }
+                        log::debug!("Live reverse jump {:?}", request.selection);
+                    }
                     if let Some(surface) = &this.surface
                         && surface.bounds.get().is_some()
                         && request.selection.is_some()
@@ -677,10 +711,11 @@ impl Preview {
     fn schedule_sync(&mut self, cx: &mut Context<Self>) {
         self.sync_task = None;
         if self.mode != Mode::Live
-            || self
-                .surface
-                .as_ref()
-                .is_none_or(|s| s.bounds.get().is_none())
+            || (!self.live.as_ref().is_some_and(|v| v.read(cx).visible())
+                && self
+                    .surface
+                    .as_ref()
+                    .is_none_or(|s| s.bounds.get().is_none()))
             || self
                 .reverse_jump
                 .is_some_and(|t| t.elapsed() < Duration::from_millis(150))
@@ -730,6 +765,9 @@ impl Preview {
 
     fn stop(&mut self, cx: &mut App) {
         self.sync_task = None;
+        self.clear_live(cx);
+        // The detached window can also own the previous renderer.
+        self.clear_page(cx);
         if let Some(surface) = self.surface.take() {
             surface.hide();
         }
@@ -763,6 +801,7 @@ impl Preview {
         self.status = "Starting Tinymist…".into();
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
         self.generation = serial;
+        let web = self.web;
         let owner = Window::window_handle(window);
         cx.notify();
         // Keep this request alive even if the tab closes, so any late successful
@@ -770,43 +809,63 @@ impl Preview {
         cx.spawn(async move |this, cx| {
             let mut attempts = 0;
             let (server, path) = loop {
-                let Ok(Some(result)) = this.update(cx, |this, cx| {
-                    (this.generation == serial).then(|| this.lookup(cx))
-                }) else { return };
-                if let Some(found) = result { break found }
+                let Ok(Some(result)) = this.update(cx, |this, cx| (this.generation == serial).then(|| this.lookup(cx))) else { return };
+                if let Some(found) = result {
+                    break found;
+                }
                 attempts += 1;
                 if attempts >= 80 {
-                    this.update(cx, |this, cx| this.fail(serial,
-                        "Tinymist unavailable. Check the Typst extension and project trust, then retry.".into(), cx)).ok();
+                    this.update(cx, |this, cx| this.fail(serial, "Tinymist unavailable. Check the Typst extension and project trust, then retry.".into(), cx)).ok();
                     return;
                 }
                 cx.background_executor().timer(Duration::from_millis(250)).await;
             };
-            let session = Session { server, id: format!("zed-{}-{serial}", std::process::id()) };
+            let session = Session {
+                server,
+                id: format!("zed-{}-{serial}", std::process::id()),
+            };
             let ready = Arc::new(AtomicBool::new(false));
-            let result = session.start(path).await.and_then(|port| {
+            let result = session.start(path.clone(), web).await.and_then(|port| {
+                if !web {
+                    return Ok((port, None));
+                }
                 ensure!(this.update(cx, |this, _| this.generation == serial)?, "Preview closed");
                 // WebView2 pumps window messages. Release all GPUI borrows first.
-                let handle = owner.update(cx, |_, win, _| {
-                    HasWindowHandle::window_handle(win).ok().map(|h| h.as_raw())
-                })?.context("Window closed")?;
-                Surface::new(handle, port, ready.clone())
+                let handle = owner.update(cx, |_, win, _| HasWindowHandle::window_handle(win).ok().map(|h| h.as_raw()))?.context("Window closed")?;
+                Surface::new(handle, port, ready.clone()).map(|surface| (port, Some(surface)))
             });
-            let installed = this.update(cx, |this, cx| {
-                if serial != this.generation { return false }
-                match result {
-                    Ok(surface) => {
-                        this.session = Some(session.clone());
-                        this.mount(surface,cx);
-                        cx.notify();
-                        true
+            let installed = this
+                .update(cx, |this, cx| {
+                    if serial != this.generation {
+                        return false;
                     }
-                    Err(error) => {
-                        this.fail(serial, format!("Preview error: {error}").into(), cx);
-                        false
+                    match result {
+                        Ok((port, surface)) => {
+                            this.session = Some(session.clone());
+                            if let Some(surface) = surface {
+                                this.mount(surface, cx);
+                            } else {
+                                let view = cx.new(|cx| Live::new(session.clone(), path, port, ready.clone(), this.follow, cx));
+                                if let Some(handle) = this.floating {
+                                    handle
+                                        .update(cx, |f, _, cx| {
+                                            f.live = Some(view.clone());
+                                            cx.notify();
+                                        })
+                                        .ok();
+                                }
+                                this.live = Some(view);
+                            }
+                            cx.notify();
+                            true
+                        }
+                        Err(error) => {
+                            this.fail(serial, format!("Preview error: {error}").into(), cx);
+                            false
+                        }
                     }
-                }
-            }).unwrap_or(false);
+                })
+                .unwrap_or(false);
             if !installed {
                 cx.update(|cx| session.stop(cx));
                 return;
@@ -815,15 +874,21 @@ impl Preview {
             // initial cursor location when opening a long manuscript.
             for _ in 0..100 {
                 cx.background_executor().timer(Duration::from_millis(100)).await;
-                if this.upgrade().is_none() { return }
-                if ready.load(Ordering::Acquire) { break }
+                if this.upgrade().is_none() {
+                    return;
+                }
+                if ready.load(Ordering::Acquire) {
+                    break;
+                }
             }
             this.update(cx, |this, cx| {
                 if this.generation == serial {
                     this.schedule_sync(cx);
                 }
-            }).ok();
-        }).detach();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn fail(&mut self, serial: u64, message: SharedString, cx: &mut Context<Self>) {
@@ -836,11 +901,36 @@ impl Preview {
 
     fn toggle(&mut self, cx: &mut Context<Self>) {
         self.follow = !self.follow;
+        if let Some(view) = &self.live {
+            view.update(cx, |v, _| v.follow(self.follow));
+        }
         self.schedule_sync(cx);
         cx.notify();
     }
 
-    fn zoom(&self, direction: i32) {
+    fn toggle_renderer(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        if self.mode == Mode::Live {
+            self.web = !self.web;
+            self.restart(win, cx);
+        }
+    }
+    fn clear_live(&mut self, cx: &mut App) {
+        if self.live.take().is_some()
+            && let Some(handle) = self.floating
+        {
+            handle
+                .update(cx, |f, _, cx| {
+                    f.live = None;
+                    cx.notify();
+                })
+                .ok();
+        }
+    }
+    fn zoom(&self, direction: i32, cx: &mut Context<Self>) {
+        if let Some(view) = &self.live {
+            view.update(cx, |v, cx| v.zoom(1.2f32.powi(direction), None, cx));
+            return;
+        }
         if let Some(surface) = &self.surface {
             static ZOOM: std::sync::OnceLock<std::io::Result<String>> = std::sync::OnceLock::new();
             let zoom =
@@ -878,6 +968,9 @@ impl Item for Preview {
             return;
         }
         log::debug!("Typst preview deactivated");
+        if let Some(view) = &self.live {
+            view.update(cx, |v, _| v.hide());
+        }
         self.sync_task = None;
         if let Some(surface) = &self.surface {
             surface.hide()
@@ -893,7 +986,8 @@ impl Item for Preview {
                     if p.mode == Mode::Live
                         && p.follow
                         && p.floating.is_none()
-                        && p.surface.as_ref().is_some_and(|s| s.bounds.get().is_none())
+                        && (p.live.as_ref().is_some_and(|v| !v.read(cx).visible())
+                            || p.surface.as_ref().is_some_and(|s| s.bounds.get().is_none()))
                     {
                         p.generation = 0;
                         p.sleeping = true;
@@ -925,6 +1019,9 @@ impl Render for Preview {
         }
         if self.floating.is_some() {
             return body.child(div().p_3().child("Preview in separate window"));
+        }
+        if let Some(live) = &self.live {
+            return body.child(live.clone());
         }
         if let Some(page) = &self.raster {
             return body.child(page.clone());

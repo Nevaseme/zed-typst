@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -613,23 +614,50 @@ internal static partial class Manager {
         return folder;
 #endif
     }
+    // WScript.Shell can reject target names outside the system ANSI code page.
+    // Keep the IShellLinkW vtable in shobjidl_core.h order, including unused entries.
+    [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellLinkW {
+        void GetPath([Out,MarshalAs(UnmanagedType.LPWStr)] StringBuilder value,int length,IntPtr data,uint flags);
+        void GetIDList(out IntPtr value);
+        void SetIDList(IntPtr value);
+        void GetDescription([Out,MarshalAs(UnmanagedType.LPWStr)] StringBuilder value,int length);
+        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string value);
+        void GetWorkingDirectory([Out,MarshalAs(UnmanagedType.LPWStr)] StringBuilder value,int length);
+        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string value);
+        void GetArguments([Out,MarshalAs(UnmanagedType.LPWStr)] StringBuilder value,int length);
+        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string value);
+        void GetHotkey(out ushort key);
+        void SetHotkey(ushort key);
+        void GetShowCmd(out int value);
+        void SetShowCmd(int value);
+        void GetIconLocation([Out,MarshalAs(UnmanagedType.LPWStr)] StringBuilder value,int length,out int index);
+        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string path,int index);
+        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path,uint reserved);
+        void Resolve(IntPtr parent,uint flags);
+        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
+    }
     static void CreateShortcut(bool desktop,bool manage,bool automatic){
         string linkPath=Path.Combine(ShortcutFolder(desktop),manage?"Zed Typst Manager.lnk":"Zed Typst.lnk");
         if(File.Exists(linkPath)){
             if(automatic)return;
             throw new IOException(I18n.T("同名のショートカットが既にあります。","A shortcut with this name already exists."));
         }
-        dynamic sh=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
-        dynamic link=sh.CreateShortcut(linkPath);
         string resource=manage?"manager.ico":"editor.ico";
         string icon=Path.Combine(InstallDir,resource);
         if(!File.Exists(icon)){
             using(var source=typeof(Manager).Assembly.GetManifestResourceStream(resource))
             using(var file=new FileStream(icon,FileMode.CreateNew,FileAccess.Write))source.CopyTo(file);
         }
-        link.IconLocation=icon+",0";link.Description=manage?I18n.T("更新と設定","Updates and settings"):I18n.T("エディタを直接起動","Open the editor");
-        link.TargetPath=Path.Combine(InstallDir,Feed.Program);link.Arguments=manage?"--manager":"--launch";
-        link.WorkingDirectory=InstallDir;link.Save();
+        var link=(IShellLinkW)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("00021401-0000-0000-C000-000000000046")));
+        try{
+            link.SetPath(Path.Combine(InstallDir,Feed.Program));
+            link.SetArguments(manage?"--manager":"--launch");
+            link.SetWorkingDirectory(InstallDir);
+            link.SetIconLocation(icon,0);
+            link.SetDescription(manage?I18n.T("更新と設定","Updates and settings"):I18n.T("エディタを直接起動","Open the editor"));
+            ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(linkPath,true);
+        }finally{Marshal.FinalReleaseComObject(link);}
     }
     internal static void Shortcut(){CreateShortcut(true,false,false);}
     static void EnsureShortcuts(){

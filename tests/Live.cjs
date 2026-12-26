@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// node tests/Live.cjs <tinymist.exe> (Node 22+). Never write into a user project.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { pathToFileURL } = require("node:url");
+const { spawn } = require("node:child_process");
+const { setTimeout: delay } = require("node:timers/promises");
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "zed-typst-live-"));
+const main = path.join(root, "main.typ");
+const chapter = path.join(root, "章.typ");
+const uri = pathToFileURL(chapter).href;
+const source = color => 'Alpha preview\n\n#rect(width: 50pt, height: 25pt, fill: rgb("' + color + '"))';
+const original = source("ef2626");
+fs.writeFileSync(main, 'First page\n#pagebreak()\n#include "章.typ"');
+fs.writeFileSync(chapter, original);
+
+const server = spawn(path.resolve(process.argv[2]), ["lsp"], { cwd: root, windowsHide: true });
+const closed = new Promise(resolve => server.once("close", resolve));
+server.stderr.resume();
+const pending = new Map();
+const positions = [];
+let bytes = Buffer.alloc(0), serial = 0, socket;
+function send(msg) {
+    const body = Buffer.from(JSON.stringify({jsonrpc: "2.0", ...msg}));
+    server.stdin.write("Content-Length: " + body.length + "\r\n\r\n");
+    server.stdin.write(body);
+}
+function request(method, params) {
+    const id = ++serial;
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(Error("Timeout " + method)), 20000);
+        pending.set(id, msg => {
+            clearTimeout(timer);
+            pending.delete(id);
+            if (msg.error) reject(Error(msg.error.message));
+            else resolve(msg.result);
+        });
+        send({id, method, params});
+    });
+}
+server.stdout.on("data", chunk => {
+    bytes = Buffer.concat([bytes,chunk]);
+    for (;;) {
+        const start = bytes.indexOf("\r\n\r\n");
+        if (start < 0) return;
+        const end = start + 4 + Number(/Content-Length:\s*(\d+)/i.exec(bytes.subarray(0,start).toString())[1]);
+        if (bytes.length < end) return;
+        const msg = JSON.parse(bytes.subarray(start+4,end));
+        bytes = bytes.subarray(end);
+        if (msg.method === "window/showDocument") {
+            positions.push(msg.params);
+            send({id:msg.id, result:{success:true}});
+        } else if (msg.method && msg.id != null) send({id:msg.id, result:null});
+        else if (!msg.method) pending.get(msg.id)?.(msg);
+    }
+});
+
+const command = (command, ...args) => request("workspace/executeCommand", {command, arguments:args});
+async function until(check, name) {
+    for (let i=0; i<400; i++) {
+        if (check()) return;
+        await delay(25);
+    }
+    throw Error("Missing " + name);
+}
+
+async function run() {
+    const folder = {uri:pathToFileURL(root).href, name:"test"};
+    await request("initialize", {processId:process.pid, rootUri:folder.uri,
+        capabilities:{window:{showDocument:{support:true}}}, workspaceFolders:[folder]});
+    send({method:"initialized", params:{}});
+    for (const file of [main, chapter]) {
+        send({method:"textDocument/didOpen", params:{textDocument:{uri:pathToFileURL(file).href,
+            version:1, languageId:"typst", text:fs.readFileSync(file,"utf8")}}});
+    }
+    const id = "native-regression";
+    const start = await command("tinymist.doStartPreview", ["--task-id", id, "--data-plane-host",
+        "127.0.0.1:0", "--partial-rendering", "true", main]);
+    let frame = 0, jump;
+    socket = new WebSocket("ws://127.0.0.1:" + start.dataPlanePort + "/");
+    socket.binaryType = "arraybuffer";
+    socket.onopen = () => socket.send("current");
+    socket.onmessage = event => {
+        const prefix = Buffer.from(event.data).subarray(0,100).toString();
+        if (/^(diff-v1|new),/.test(prefix)) frame++;
+        if (prefix.startsWith("jump,")) jump = prefix.slice(5).split(" ").map(Number);
+    };
+    await until(() => frame > 0, "first frame");
+    async function checkPage(color) {
+        const result = await command("tinymist.exportSvg", main, {pages:["2"]}, {write:false});
+        assert.equal(result.total_pages,2);
+        assert.equal(result.items.length,1);
+        assert.equal(result.items[0].page,1);
+        assert.ok(Buffer.from(result.items[0].data,"base64").toString().toLowerCase().includes(color));
+        assert.ok(!fs.existsSync(path.join(root,"main.svg")));
+    }
+    await checkPage("ef2626");
+    const previous = frame;
+    send({method:"textDocument/didChange",params:{textDocument:{uri,version:2},
+        contentChanges:[{text:source("243af2")}]}});
+    await until(() => frame > previous, "unsaved update");
+    await checkPage("243af2");
+    assert.equal(fs.readFileSync(chapter,"utf8"),original);
+    await command("tinymist.scrollPreview",id,{event:"panelScrollTo",filepath:chapter,line:0,character:2});
+    await until(() => jump, "source location");
+    assert.equal(jump[0],2);
+    socket.send("src-point " + JSON.stringify({page_no:jump[0],x:jump[1]+3,y:jump[2]-4}));
+    await until(() => positions.length, "reverse jump");
+    const last = positions.at(-1);
+    assert.equal(decodeURIComponent(last.uri).toLowerCase(),decodeURIComponent(uri).toLowerCase());
+    assert.equal(last.selection.start.line,0);
+    assert.ok(last.takeFocus);
+    await command("tinymist.doKillPreview",id);
+    console.log("PASS native Live protocol, in-memory SVG, unsaved include and both jump directions");
+}
+
+run().catch(e => {console.error(e); process.exitCode=1;}).finally(async () => {
+    socket?.close();
+    if (server.exitCode === null) server.kill();
+    await closed;
+    for (const file of [main,chapter]) fs.unlinkSync(file);
+    fs.rmdirSync(root);
+});

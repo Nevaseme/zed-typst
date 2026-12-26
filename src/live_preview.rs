@@ -1,0 +1,549 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Keep Tinymist's preview session for source mapping and change notifications.
+//! Page pixels come from the same server's in-memory exports.
+use super::live_pages::{self as pages, Layout, MAX_CACHE, MAX_PAGES};
+use super::*;
+use gpui::{MouseButton, Point, RenderImage, point, size};
+use std::collections::BTreeMap;
+
+struct Page {
+    revision: u64,
+    resolution: u32,
+    hash: u64,
+    image: Arc<RenderImage>,
+    painted: Cell<bool>,
+}
+
+pub(super) struct Live {
+    viewport: Bounds<Pixels>,
+    scale: f32,
+    layout: Layout,
+    pages: BTreeMap<usize, Page>,
+    revision: u64,
+    rendering: Option<Task<()>>,
+    _socket: Task<()>,
+    clicked: Option<Instant>,
+    sender: smol::channel::Sender<String>,
+    session: Session,
+    source: PathBuf,
+    visible: bool,
+    ready: Arc<AtomicBool>,
+    follow: bool,
+    pending: Option<(usize, f32, f32)>,
+    failure: Option<SharedString>,
+    drag: Option<(f32, f32)>,
+}
+
+async fn connect(port: u16) -> Result<async_tungstenite::WebSocketStream<smol::net::TcpStream>> {
+    let tcp = smol::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    tcp.set_nodelay(true)?;
+    Ok(
+        async_tungstenite::client_async(format!("ws://127.0.0.1:{port}/"), tcp)
+            .await?
+            .0,
+    )
+}
+
+impl Live {
+    pub(super) fn new(
+        session: Session,
+        source: PathBuf,
+        port: u16,
+        ready: Arc<AtomicBool>,
+        follow: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (sender, receiver) = smol::channel::bounded::<String>(8);
+        let task = cx.spawn(async move |this, cx| {
+            use async_tungstenite::tungstenite::Message;
+            use futures::{FutureExt as _, StreamExt as _};
+            for attempt in 0..4 {
+                if attempt > 0 {
+                    cx.background_executor().timer(Duration::from_millis(250 * attempt)).await;
+                }
+                let result: Result<()> = async {
+                    let mut socket = connect(port).await?;
+                    socket.send(Message::Text("current".into())).await?;
+                    loop {
+                        futures::select_biased! {
+                            request=receiver.recv().fuse()=>{
+                                let Ok(request)=request else{return Ok(())};
+                                socket.send(Message::Text(request.into())).await?;
+                            }
+                            incoming=socket.next().fuse()=>{
+                                let Some(incoming)=incoming else{anyhow::bail!("Preview disconnected")};
+                                let data=incoming?;
+                                if data.is_close(){anyhow::bail!("Preview closed")}
+                                let raw=data.into_data();
+                                if raw.starts_with(b"diff-v1,")||raw.starts_with(b"new,"){
+                                    this.update(cx,|view,cx|{
+                                        view.revision+=1;
+                                        if view.failure.take().is_some(){cx.notify();}
+                                        view.refresh(cx);
+                                    })?;
+                                }else if let Some(pos)=pages::parse_jump(&raw){
+                                    this.update(cx,|view,cx|{
+                                        if view.follow && view.visible && view.clicked.is_none_or(|t|t.elapsed()>Duration::from_millis(200)){
+                                            view.pending=Some(pos);
+                                            view.apply_jump(cx);
+                                        }
+                                    })?;
+                                }
+                            }
+                        }
+                    }
+                }
+                .await;
+                if result.is_ok() || this.upgrade().is_none() {
+                    return;
+                }
+                log::debug!("Typst preview socket: {:?}", result.err());
+            }
+            this.update(cx, |view, cx| view.error("Tinymist disconnected. Refresh the preview.", cx)).ok();
+        });
+        cx.on_release(|v, cx| {
+            for (_, p) in std::mem::take(&mut v.pages) {
+                cx.drop_image(p.image, None);
+            }
+        })
+        .detach();
+        Self {
+            viewport: Bounds::default(),
+            scale: 1.,
+            layout: Layout::new(),
+            pages: BTreeMap::new(),
+            revision: 0,
+            rendering: None,
+            _socket: task,
+            clicked: None,
+            sender,
+            session,
+            source,
+            visible: true,
+            ready,
+            follow,
+            pending: None,
+            failure: None,
+            drag: None,
+        }
+    }
+    pub(super) fn visible(&self) -> bool {
+        self.visible
+    }
+    pub(super) fn hide(&mut self) {
+        self.visible = false;
+        self.pending = None;
+        self.drag = None;
+    }
+    pub(super) fn follow(&mut self, value: bool) {
+        self.follow = value;
+        self.pending = None;
+    }
+    pub(super) fn take_click(&mut self) -> bool {
+        self.visible
+            && self
+                .clicked
+                .take()
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+    }
+    fn error(&mut self, message: &'static str, cx: &mut Context<Self>) {
+        self.failure = Some(message.into());
+        cx.notify();
+    }
+    fn apply_jump(&mut self, cx: &mut Context<Self>) {
+        if let Some((index, x, y)) = self.pending
+            && self.layout.width > 0.
+            && index < self.layout.total
+        {
+            self.layout.jump(index, x, y);
+            if self.pages.contains_key(&index) {
+                self.pending = None;
+            }
+            log::debug!("Live jump page {}", index + 1);
+            self.refresh(cx);
+            cx.notify();
+        }
+    }
+    fn resolution(&self) -> u32 {
+        // Quantise by 32 physical pixels to avoid rerasterizing on every
+        // single pixel of a split-pane resize.
+        ((self.layout.width() * self.scale).ceil() as u32)
+            .clamp(32, 3072)
+            .next_multiple_of(32)
+    }
+    fn next(&self) -> Option<(usize, u32, u64)> {
+        if !self.visible
+            || self.revision == 0
+            || self.layout.width <= 0.
+            || self.layout.height <= 0.
+        {
+            return None;
+        }
+        let width = self.resolution();
+        let mut slots = self.layout.visible();
+        slots.sort_by_key(|p| {
+            let area = (p.top + p.height).min(self.layout.height) - p.top.max(0.);
+            // Age comes before area so a second visible page cannot starve
+            // when the author keeps typing faster than we can rasterize.
+            (self.pages.get(&p.index).map(|p| p.revision), -(area as i32))
+        });
+        slots
+            .into_iter()
+            .find(|p| {
+                self.pages
+                    .get(&p.index)
+                    .is_none_or(|old| old.resolution != width || old.revision != self.revision)
+            })
+            .map(|p| (p.index, width, self.revision))
+    }
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.rendering.is_some() || self.next().is_none() {
+            return;
+        }
+        // At most one export and raster job per preview. A new change replaces
+        // all queued work, even if the compiler is slower than typing.
+        self.rendering = Some(cx.spawn(async move |this, cx| {
+            let mut failures = 0;
+            loop {
+                let Ok(Some((index, width, revision, server, path, previous))) = this.update(cx, |v, _| {
+                    let (index, width, rev) = v.next()?;
+                    let previous = v.pages.get(&index).filter(|p| p.resolution == width).map(|p| p.hash);
+                    Some((index, width, rev, v.session.server.clone(), v.source.clone(), previous))
+                }) else {
+                    break;
+                };
+                let start = Instant::now();
+                let result = cx
+                    .background_spawn(async move {
+                        let mut value = command(&server, "tinymist.exportSvg", vec![json!(path), json!({"pages":[(index+1).to_string()]}), json!({"write":false})])
+                            .await?
+                            .context("No compiled document")?;
+                        let total = value["total_pages"].as_u64().context("Missing page count")? as usize;
+                        ensure!(total <= MAX_PAGES, "Too many pages");
+                        if index >= total {
+                            return anyhow::Ok((total, 0, None));
+                        }
+                        let item = &mut value["items"][0];
+                        ensure!(item["page"].as_u64() == Some(index as u64), "Unexpected page");
+                        let Value::String(data) = item["data"].take() else { anyhow::bail!("Missing SVG") };
+                        use std::hash::{Hash, Hasher};
+                        let mut hasher = std::hash::DefaultHasher::new();
+                        data.hash(&mut hasher);
+                        let hash = hasher.finish();
+                        if previous == Some(hash) {
+                            return Ok((total, hash, None));
+                        }
+                        let bitmap = pages::rasterize(&data, width)?;
+                        let buf = image::RgbaImage::from_raw(bitmap.width, bitmap.height, bitmap.bgra).context("Invalid bitmap")?;
+                        let image = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
+                        Ok((total, hash, Some((bitmap.size, image))))
+                    })
+                    .await;
+                let (total, hash, image) = match result {
+                    Ok(data) => {
+                        failures = 0;
+                        data
+                    }
+                    Err(e) => {
+                        failures += 1;
+                        log::debug!("Live page export: {e}");
+                        if failures >= 3 {
+                            this.update(cx, |v, cx| v.error("Waiting for a valid document. Tools → Web preview is also available.", cx)).ok();
+                            break;
+                        }
+                        cx.background_executor().timer(Duration::from_millis(150 * failures)).await;
+                        continue;
+                    }
+                };
+                if this
+                    .update(cx, |v, cx| {
+                        if !v.visible || width != v.resolution() {
+                            return;
+                        }
+                        let count_changed = v.layout.total != total;
+                        v.layout.total = total;
+                        v.layout.sizes.retain(|&n, _| n < total);
+                        if v.failure.take().is_some() {
+                            cx.notify();
+                        }
+                        if let Some((size, image)) = image {
+                            let anchor = v.layout.visible().first().copied();
+                            if index != 0 && size == v.layout.size(0) {
+                                v.layout.sizes.remove(&index);
+                            } else {
+                                v.layout.sizes.insert(index, size);
+                            }
+                            if let Some(anchor) = anchor {
+                                v.layout.y = v.layout.top(anchor.index) - anchor.top;
+                            }
+                            if let Some(old) = v.pages.insert(
+                                index,
+                                Page {
+                                    revision,
+                                    resolution: width,
+                                    hash,
+                                    image,
+                                    painted: Cell::new(false),
+                                },
+                            ) {
+                                cx.drop_image(old.image, None);
+                            }
+                            log::trace!("Live rendered page {}/{} width={} rev={} in {:.1}ms", index + 1, total, width, revision, start.elapsed().as_secs_f64() * 1000.);
+                            cx.notify();
+                        } else if let Some(page) = v.pages.get_mut(&index) {
+                            page.revision = revision;
+                        }
+                        if count_changed {
+                            cx.notify();
+                        }
+                        v.layout.clamp();
+                        v.evict(cx);
+                        v.apply_jump(cx);
+                        if total == 0 {
+                            // A later edit must be able to request page one again.
+                            v.layout.total = 1;
+                            v.error("The document has no pages.", cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                if total == 0 {
+                    break;
+                }
+            }
+            this.update(cx, |v, _| v.rendering = None).ok();
+        }));
+    }
+    fn evict(&mut self, cx: &mut Context<Self>) {
+        let visible = self.layout.visible();
+        let first = visible.first().map_or(0, |p| p.index);
+        let end = visible.last().map_or(first, |p| p.index);
+        let mut retained = 0;
+        self.pages.retain(|&index, p| {
+            let keep =
+                index < self.layout.total && index >= first.saturating_sub(1) && index <= end + 1;
+            if keep {
+                retained += p.image.as_bytes(0).map_or(0, <[u8]>::len);
+            } else {
+                cx.drop_image(p.image.clone(), None);
+            }
+            keep
+        });
+        if retained > MAX_CACHE {
+            self.pages.retain(|&index, p| {
+                if index < first || index > end {
+                    cx.drop_image(p.image.clone(), None);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
+    pub(super) fn zoom(&mut self, factor: f32, anchor: Option<(f32, f32)>, cx: &mut Context<Self>) {
+        let l = &mut self.layout;
+        l.resize(
+            l.width,
+            l.height,
+            l.zoom * factor,
+            anchor.unwrap_or((l.width * 0.5, l.height * 0.5)),
+        );
+        self.pending = None;
+        self.refresh(cx);
+        cx.notify();
+    }
+    fn pos(&self, p: Point<Pixels>) -> (f32, f32) {
+        (
+            (p.x - self.viewport.origin.x).into(),
+            (p.y - self.viewport.origin.y).into(),
+        )
+    }
+    fn wheel(&mut self, e: &gpui::ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let delta = e.delta.pixel_delta(px(38.));
+        let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
+        if e.modifiers.control {
+            self.zoom((dy / 400.).exp(), Some(self.pos(e.position)), cx);
+        } else {
+            if e.modifiers.shift && dx == 0. {
+                self.layout.x -= dy;
+            } else {
+                self.layout.x -= dx;
+                self.layout.y -= dy;
+            }
+            self.scrolled(cx);
+        }
+        cx.stop_propagation();
+    }
+    fn scrolled(&mut self, cx: &mut Context<Self>) {
+        self.pending = None;
+        self.layout.clamp();
+        self.evict(cx);
+        self.refresh(cx);
+        cx.notify();
+    }
+    fn thumb(&self) -> (f32, f32) {
+        let h = self.layout.height;
+        let max = self.layout.max_y();
+        let len = (h * h / (h + max)).max(22.).min(h);
+        ((h - len) * self.layout.y / max.max(1.), len)
+    }
+    fn press(&mut self, e: &gpui::MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let (x, y) = self.pos(e.position);
+        if x >= self.layout.width - 10. && self.layout.max_y() > 0. {
+            let (top, len) = self.thumb();
+            if y < top || y > top + len {
+                self.layout.y += if y < top { -0.9 } else { 0.9 } * self.layout.height;
+                self.scrolled(cx);
+            }
+            self.drag = Some((y, self.layout.y));
+            return;
+        }
+        if let Some((index, x, y)) = self.layout.hit(x, y)
+            && self
+                .pages
+                .get(&index)
+                .is_some_and(|p| p.revision == self.revision)
+        {
+            let pos = json!({"page_no":index+1,"x":x,"y":y});
+            if self.sender.try_send(format!("src-point {pos}")).is_ok() {
+                self.clicked = Some(Instant::now());
+                log::debug!("Live click {pos}");
+            }
+        }
+    }
+    fn measure(&mut self, rect: Bounds<Pixels>, scale: f32, cx: &mut Context<Self>) {
+        if self.viewport == rect && self.scale == scale {
+            return;
+        }
+        self.viewport = rect;
+        self.scale = scale;
+        let l = &mut self.layout;
+        l.resize(
+            rect.size.width.into(),
+            rect.size.height.into(),
+            l.zoom,
+            (0., 0.),
+        );
+        self.apply_jump(cx);
+        self.refresh(cx);
+        cx.notify();
+    }
+    fn paint(&self, b: Bounds<Pixels>, win: &mut Window) {
+        let l = &self.layout;
+        for rect in l.visible() {
+            let origin = b.origin + point(px(l.left()), px(rect.top));
+            let area = Bounds::new(origin, size(px(l.width()), px(rect.height)));
+            if let Some(p) = self.pages.get(&rect.index) {
+                if win
+                    .paint_image(b, area, Default::default(), p.image.clone(), 0, false)
+                    .log_err()
+                    .is_some()
+                {
+                    self.ready.store(true, Ordering::Release);
+                    if !p.painted.replace(true) {
+                        log::trace!(
+                            "Live paint rev={} page={} x={} y={} width={} h={} scale={} ms={}",
+                            p.revision,
+                            rect.index + 1,
+                            f32::from(origin.x),
+                            f32::from(origin.y),
+                            l.width(),
+                            rect.height,
+                            self.scale,
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis()
+                        );
+                    }
+                }
+            } else {
+                win.paint_quad(gpui::fill(area, gpui::rgb(0xffffff)));
+            }
+        }
+        if l.max_y() > 0. {
+            let (top, h) = self.thumb();
+            win.paint_quad(gpui::fill(
+                Bounds::new(
+                    b.origin + point(px(l.width - 8.), px(top)),
+                    size(px(6.), px(h)),
+                ),
+                gpui::rgba(0x888888aa),
+            ));
+        }
+    }
+}
+
+impl Render for Live {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.visible {
+            self.visible = true;
+            self.refresh(cx);
+        }
+        let weak = cx.weak_entity();
+        let mut container = div()
+            .relative()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .overflow_hidden()
+            .on_scroll(cx.listener(Self::wheel))
+            .on_pinch(cx.listener(|v, e: &gpui::PinchEvent, _, cx| {
+                v.zoom(1. + e.delta, Some(v.pos(e.position)), cx)
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
+            .on_mouse_move(cx.listener(|v, e: &gpui::MouseMoveEvent, _, cx| {
+                if let Some((start, y)) = v.drag {
+                    if e.pressed_button != Some(MouseButton::Left) {
+                        v.drag = None;
+                        return;
+                    }
+                    let (_, h) = v.thumb();
+                    v.layout.y = y
+                        + (v.pos(e.position).1 - start) * v.layout.max_y()
+                            / (v.layout.height - h).max(1.);
+                    v.scrolled(cx);
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| v.drag = None))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|v, _, _, _| v.drag = None))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, win, cx| {
+                        let Some(view) = weak.upgrade() else { return };
+                        let v = view.read(cx);
+                        let scale = win.scale_factor();
+                        if v.viewport != bounds || v.scale != scale {
+                            let weak = weak.clone();
+                            cx.defer(move |cx| {
+                                weak.update(cx, |v, cx| v.measure(bounds, scale, cx)).ok();
+                            });
+                        }
+                        view.read(cx).paint(bounds, win);
+                    },
+                )
+                .size_full(),
+            );
+        let loading: SharedString = "Waiting for Tinymist…".into();
+        if let Some(message) = self
+            .failure
+            .as_ref()
+            .or_else(|| (self.pages.is_empty() && self.revision == 0).then_some(&loading))
+        {
+            container = container.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .bg(cx.theme().colors().panel_background)
+                    .p_2()
+                    .child(message.clone()),
+            );
+        }
+        container
+    }
+}

@@ -38,6 +38,8 @@ $$
 | Draft | 保存時 | 画像や CeTZ・Fletcher の図を枠で代用します。改ページや寸法は PDF で確認してください。 |
 | Low RAM | 保存時 | 1 ページずつ表示します。‹ と › で移動します。Tinymist の補完と診断は Live に戻すと再開します。 |
 
+Live は Rust と GPUI で描画します。文字を選択・コピーする場合や、リンクを開く場合、表示が崩れる場合は **Tools → Web preview** に切り替えてください。**Tools → Native preview** で戻せます。PDF・Edit PDF・Draft は引き続き WebView2 を使います。
+
 Follow がオンの Live タブは、同じペインの別タブを表示して 2 分経つとプレビューを停止します。タブに戻ると自動で再開します。別ウィンドウや PDF の編集中には停止しません。
 
 PDF・Edit PDF・Draft・Low RAM は保存済みのファイルを使います。動的にパスを組み立てる原稿などでは、Draft で図を省略できない場合があります。外部で更新したデータが反映されない場合は **Tools → Refresh** で再生成してください。
