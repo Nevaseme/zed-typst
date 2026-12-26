@@ -80,9 +80,10 @@ if(!$pr.WaitForExit(90000)){throw 'Action validation timed out'}
 $pr.WaitForExit()
 if($pr.ExitCode){throw 'Cannot launch editor'}
 $actions=Get-Content "$build\actions.json" -Raw
-foreach($a in 'OpenPreviewToTheSide','TogglePreviewSync','RefreshPreview','TogglePreviewWindow','TogglePreviewRenderer','PreviewPdf','EditPdf','PreviewDraft','ToggleLowMemory','InsertTable','OptimizeImage','DocumentOutline'){
+foreach($a in 'OpenPreviewToTheSide','TogglePreviewSync','RefreshPreview','TogglePreviewWindow','PreviewPdf','EditPdf','PreviewDraft','ToggleLowMemory','InsertTable','OptimizeImage','DocumentOutline'){
     if(!$actions.Contains("typst::$a")){throw "Missing preview action $a"}
 }
+if($actions.Contains('typst::TogglePreviewRenderer')){throw 'Unexpected legacy WebView2 renderer switch'}
 & "$root\tests\Preview.ps1"
 Write-Host "Verification took $([Math]::Round($elapsed.Elapsed.TotalSeconds,1)) seconds"
 $elapsed.Restart()
