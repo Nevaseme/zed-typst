@@ -88,7 +88,10 @@ pub struct SlotRect {
 #[derive(Default)]
 pub struct Layout {
     pub total: usize,
-    pub sizes: BTreeMap<usize, PageSize>,
+    sizes: BTreeMap<usize, PageSize>,
+    // Cumulative height deltas only for pages with a non-default size.
+    // A uniform document needs no per-page index, even while scrolling.
+    offsets: Vec<(usize, f64)>,
     pub width: f32,
     pub height: f32,
     pub zoom: f32,
@@ -122,14 +125,45 @@ impl Layout {
     fn height_for(&self, s: PageSize) -> f32 {
         (self.width() * s.h / s.w).max(1.)
     }
+    fn reindex(&mut self, from: usize) {
+        let first = from.max(1);
+        self.offsets
+            .truncate(self.offsets.partition_point(|(n, _)| *n < first));
+        let mut delta = self.offsets.last().map_or(0., |v| v.1);
+        let normal = self.height_for(self.default_size()) as f64;
+        for (&i, &size) in self.sizes.range(first..) {
+            delta += self.height_for(size) as f64 - normal;
+            self.offsets.push((i, delta));
+        }
+    }
+    pub fn set_count(&mut self, n: usize) {
+        if n < self.total {
+            self.sizes.split_off(&n);
+            self.offsets
+                .truncate(self.offsets.partition_point(|(i, _)| *i < n));
+        }
+        self.total = n;
+    }
+    pub fn set_size(&mut self, index: usize, size: PageSize) {
+        let old = self.sizes.get(&index).copied();
+        if old == Some(size) {
+            return;
+        }
+        if index != 0 && size == self.default_size() {
+            if old.is_none() {
+                return;
+            }
+            self.sizes.remove(&index);
+        } else {
+            self.sizes.insert(index, size);
+        }
+        self.reindex(index);
+    }
     pub fn top(&self, index: usize) -> f32 {
         let h = self.height_for(self.default_size());
-        GAP + (h + GAP) * index as f32
-            + self
-                .sizes
-                .range(..index)
-                .map(|(_, s)| self.height_for(*s) - h)
-                .sum::<f32>()
+        let k = self.offsets.partition_point(|(i, _)| *i < index);
+        let delta = if k == 0 { 0. } else { self.offsets[k - 1].1 };
+        (GAP as f64 + (h + GAP) as f64 * index as f64 + delta) as f32
     }
     pub fn max_y(&self) -> f32 {
         (self.top(self.total) - self.height).max(0.)
@@ -140,10 +174,31 @@ impl Layout {
             .clamp(0., (self.width() + 2. * GAP - self.width).max(0.));
         self.y = self.y.clamp(0., self.max_y());
     }
+    pub fn neighbor(&self, forward: bool, width: u32, retained: usize) -> Option<usize> {
+        let slots = self.visible();
+        let index = if forward {
+            slots.last()?.index + 1
+        } else {
+            slots.first()?.index.checked_sub(1)?
+        };
+        if index >= self.total {
+            return None;
+        }
+        let s = self.size(index);
+        let height = (width as f32 * s.h / s.w).ceil() as usize;
+        let cost = height.checked_mul(width as usize * 4)?;
+        (cost <= 8 * 1024 * 1024 && retained.saturating_add(cost) <= MAX_CACHE).then_some(index)
+    }
     pub fn visible(&self) -> Vec<SlotRect> {
         let mut pages = Vec::new();
         let mut low = 0;
         let mut high = self.total;
+        if self.offsets.is_empty() {
+            low = (((self.y - GAP) / (self.height_for(self.default_size()) + GAP)).floor()
+                as usize)
+                .min(high);
+            high = low;
+        }
         while low < high {
             let mid = (low + high) / 2;
             if self.top(mid + 1) <= self.y {
@@ -179,6 +234,9 @@ impl Layout {
         self.width = w;
         self.height = h;
         self.zoom = zoom.clamp(0.25, 5.);
+        if !self.offsets.is_empty() {
+            self.reindex(1);
+        }
         if !first {
             self.x = 0.;
             self.x = self.left() + x * self.width() - ax;
@@ -975,11 +1033,49 @@ mod tests {
         let mut l = Layout::new();
         l.total = 40;
         l.resize(620., 800., 1., (0., 0.));
-        l.sizes.insert(0, PageSize { w: 600., h: 800. });
-        l.sizes.insert(3, PageSize { w: 800., h: 400. });
+        l.set_size(0, PageSize { w: 600., h: 800. });
+        l.set_size(3, PageSize { w: 800., h: 400. });
         l
     }
 
+    #[test]
+    fn only_one_neighbor_in_scroll_direction_within_budget() {
+        let mut l = sample();
+        assert_eq!(l.neighbor(true, 600, 0), Some(1));
+        assert_eq!(l.neighbor(false, 600, 0), None);
+        assert_eq!(l.neighbor(true, 600, MAX_CACHE - 128), None);
+        l.y = l.top(12) + 380.;
+        assert_eq!(l.neighbor(true, 600, 0), Some(14));
+        assert_eq!(l.neighbor(false, 600, 0), Some(11));
+        l.y = l.max_y();
+        assert_eq!(l.neighbor(true, 600, 0), None);
+    }
+    #[test]
+    fn long_mixed_document_reindexes_only_on_page_size_changes() {
+        let mut l = Layout::new();
+        l.resize(620., 800., 1., (0., 0.));
+        l.set_count(1200);
+        for i in 0..l.total {
+            l.set_size(
+                i,
+                PageSize {
+                    w: 600.,
+                    h: if i % 2 == 0 { 800. } else { 400. },
+                },
+            );
+        }
+        assert_eq!(l.top(1000), GAP + 610000.);
+        l.set_size(1, PageSize { w: 600., h: 800. });
+        assert_eq!(l.top(1000), GAP + 610400.);
+        l.jump(1198, 240., 100.);
+        assert_eq!(l.visible()[0].index, 1197);
+        l.set_count(100);
+        l.clamp();
+        assert_eq!(l.visible().last().unwrap().index, 99);
+        assert!(l.size(101) == l.size(0));
+        l.resize(620., 800., 2., (0., 0.));
+        assert_eq!(l.top(100), GAP + 121800.);
+    }
     #[test]
     fn mixed_pages_source_coordinates_are_reversible() {
         let mut l = sample();

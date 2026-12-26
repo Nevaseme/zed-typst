@@ -134,6 +134,12 @@ struct Page {
 }
 
 impl Page {
+    fn bytes(&self) -> usize {
+        self.image
+            .iter()
+            .map(|s| s.image.as_bytes(0).map_or(0, <[u8]>::len))
+            .sum()
+    }
     fn release(&self, next: Option<&Page>, cx: &mut App) {
         for strip in &self.image {
             if next.is_none_or(|p| {
@@ -156,6 +162,7 @@ pub(super) struct Live {
     pages: BTreeMap<usize, Page>,
     revision: u64,
     rendering: Option<Task<()>>,
+    prefetch: Option<Task<()>>,
     _socket: Option<Task<()>>,
     idle_page: Arc<Mutex<Option<RenderJob>>>,
     clicked: Option<Instant>,
@@ -172,7 +179,9 @@ pub(super) struct Live {
     restore_position: Option<(usize, f32)>,
 }
 
-async fn connect(port: u16) -> Result<async_tungstenite::WebSocketStream<smol::net::TcpStream>> {
+pub(super) async fn connect(
+    port: u16,
+) -> Result<async_tungstenite::WebSocketStream<smol::net::TcpStream>> {
     let tcp = smol::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     tcp.set_nodelay(true)?;
     Ok(
@@ -303,6 +312,7 @@ impl Live {
             pages: BTreeMap::new(),
             revision: u64::from(session.is_none()),
             rendering: None,
+            prefetch: None,
             _socket: task,
             idle_page,
             clicked: None,
@@ -323,6 +333,7 @@ impl Live {
         self.visible
     }
     pub(super) fn hide(&mut self) {
+        self.prefetch = None;
         self.set_idle_page(None);
         self.visible = false;
         self.window = None;
@@ -477,6 +488,10 @@ impl Live {
             Update::Changed(pending) => pending,
         };
         self.reading.invalidate();
+        self.prefetch = None;
+        if self.reading.find.is_some() {
+            cx.notify();
+        }
         for p in self.pages.values_mut() {
             p.paper = None;
         }
@@ -556,18 +571,13 @@ impl Live {
                             return;
                         }
                         let count_changed = v.layout.total != total;
-                        v.layout.total = total;
-                        v.layout.sizes.retain(|&n, _| n < total);
+                        v.layout.set_count(total);
                         if v.failure.take().is_some() {
                             cx.notify();
                         }
                         if let Some((size, image)) = image {
                             let anchor = v.layout.visible().first().copied();
-                            if index != 0 && size == v.layout.size(0) {
-                                v.layout.sizes.remove(&index);
-                            } else {
-                                v.layout.sizes.insert(index, size);
-                            }
+                            v.layout.set_size(index, size);
                             if let Some(anchor) = anchor {
                                 v.layout.y = v.layout.top(anchor.index) - anchor.top;
                             }
@@ -646,11 +656,7 @@ impl Live {
                 if index < first || index > end.min(first + 1) {
                     p.scene = None;
                 }
-                retained += p
-                    .image
-                    .iter()
-                    .map(|strip| strip.image.as_bytes(0).map_or(0, <[u8]>::len))
-                    .sum::<usize>();
+                retained += p.bytes();
             } else {
                 p.release(None, cx);
             }
@@ -669,6 +675,7 @@ impl Live {
     }
 
     pub(super) fn zoom(&mut self, factor: f32, anchor: Option<(f32, f32)>, cx: &mut Context<Self>) {
+        self.prefetch = None;
         let l = &mut self.layout;
         l.resize(
             l.width,
@@ -692,6 +699,7 @@ impl Live {
         if e.modifiers.control {
             self.zoom((dy / 400.).exp(), Some(self.pos(e.position)), cx);
         } else {
+            let previous = self.layout.y;
             if e.modifiers.shift && dx == 0. {
                 self.layout.x -= dy;
             } else {
@@ -699,10 +707,106 @@ impl Live {
                 self.layout.y -= dy;
             }
             self.scrolled(cx);
+            if self.session.is_some() && self.layout.y != previous && self.layout.total > 2 {
+                self.prefetch_neighbor(self.layout.y > previous, cx);
+            }
         }
         cx.stop_propagation();
     }
+    // A settled scroll may warm one following page. Never run an idle loop
+    // or hold an extra parsed SVG. Visible pages and new edits take priority.
+    fn prefetch_neighbor(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.prefetch = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(95))
+                .await;
+            let Ok(Some(job)) = this.update(cx, |v, _| {
+                if !v.visible || v.rendering.is_some() || v.failure.is_some() {
+                    return None;
+                }
+                let width = v.resolution();
+                let retained = v.pages.values().map(Page::bytes).sum();
+                let index = v.layout.neighbor(forward, width, retained)?;
+                if v.pages
+                    .get(&index)
+                    .is_some_and(|p| p.revision == v.revision && p.resolution == width)
+                {
+                    return None;
+                }
+                Some(RenderJob {
+                    target: Target {
+                        index,
+                        width,
+                        revision: v.revision,
+                    },
+                    path: v.source.clone(),
+                    server: Some(Arc::downgrade(&v.session.as_ref()?.server)),
+                    previous: None,
+                })
+            }) else {
+                return;
+            };
+            let Target {
+                index,
+                width,
+                revision,
+            } = job.target;
+            let Ok((count, hash, Some((size, image)), _, _)) =
+                job.start(cx.background_executor()).task.await
+            else {
+                return;
+            };
+            this.update(cx, |v, cx| {
+                if !v.visible
+                    || v.revision != revision
+                    || v.resolution() != width
+                    || v.layout.total != count
+                    || v.rendering.is_some()
+                    || v.layout.neighbor(forward, width, 0) != Some(index)
+                {
+                    return;
+                }
+                let page = Page {
+                    revision,
+                    resolution: width,
+                    hash,
+                    scene: None,
+                    image,
+                    painted: Cell::new(false),
+                    paper: None,
+                };
+                let retained: usize = v.pages.values().map(Page::bytes).sum();
+                if page.bytes() > 8 * 1024 * 1024 || retained + page.bytes() > MAX_CACHE {
+                    return;
+                }
+                let visible = v.layout.visible();
+                let anchor = visible.first().copied();
+                // Reuse the off-screen cache slot behind the reader, instead
+                // of retaining an extra full bitmap in both directions.
+                if let (Some(first), Some(last)) = (anchor, visible.last()) {
+                    v.pages.retain(|&i, old| {
+                        let keep = i >= first.index && i <= last.index;
+                        if !keep {
+                            old.release(None, cx);
+                        }
+                        keep
+                    });
+                }
+                v.layout.set_size(index, size);
+                if let Some(p) = anchor {
+                    v.layout.y = v.layout.top(p.index) - p.top;
+                    v.layout.clamp();
+                }
+                if let Some(old) = v.pages.insert(index, page) {
+                    old.release(None, cx);
+                }
+                log::trace!("Live prefetched page={} rev={revision}", index + 1);
+            })
+            .ok();
+        }));
+    }
     fn scrolled(&mut self, cx: &mut Context<Self>) {
+        self.prefetch = None;
         self.pending = None;
         self.layout.clamp();
         self.evict(cx);

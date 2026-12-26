@@ -388,6 +388,8 @@ struct Preview {
     more_tools: bool,
     features: [bool; 3],
     session: Option<Session>,
+    mapping_port: u16,
+    mapping_reply: Option<smol::channel::Sender<pdf_source::SourcePoint>>,
     live: Option<Entity<Live>>,
     generation: u64,
     status: SharedString,
@@ -430,6 +432,8 @@ impl Preview {
             more_tools: false,
             features,
             session: None,
+            mapping_port: 0,
+            mapping_reply: None,
             live: None,
             generation: 0,
             status: "".into(),
@@ -479,6 +483,8 @@ impl Preview {
                         .as_ref()
                         .is_some_and(|s| s.server.server_id() == *id) =>
                 {
+                    this.mapping_reply = None;
+                    this.session = None;
                     this.restart(window, cx);
                 }
                 project::Event::LanguageServerAdded(_, name, _)
@@ -489,6 +495,23 @@ impl Preview {
                     this.restart(window, cx);
                 }
                 project::Event::LanguageServerShowDocument(request) if request.take_focus => {
+                    if this.mode == Mode::Edit
+                        && !request.external
+                        && let Some(tx) = &this.mapping_reply
+                        && let Some(range) = request.selection
+                        && let Ok(uri) = url::Url::parse(request.uri.as_str())
+                        && let Ok(file) = uri.to_file_path()
+                        && file
+                            .extension()
+                            .is_some_and(|s| s.eq_ignore_ascii_case("typ"))
+                    {
+                        let pos = range.start;
+                        let _ = tx.try_send(pdf_source::SourcePoint {
+                            file,
+                            row: pos.line,
+                            col: pos.character,
+                        });
+                    }
                     if request.selection.is_some()
                         && request.uri.as_str().ends_with(".typ")
                         && this
@@ -594,6 +617,7 @@ impl Preview {
     }
 
     fn stop(&mut self, cx: &mut App) {
+        self.mapping_reply = None;
         self.sync_task = None;
         self.clear_live(cx);
         // The detached window can also own the previous renderer.
@@ -660,6 +684,7 @@ impl Preview {
                     match result {
                         Ok(port) => {
                             this.session=Some(session.clone());
+                            this.mapping_port=port;
                             let origin=(cx.weak_entity(),owner);
                             let view=cx.new(|cx| Live::new(Some(session.clone()),path,port,ready.clone(),this.follow,origin,None,cx));
                             this.mount_live(view,cx);
@@ -795,6 +820,19 @@ impl Render for Preview {
         let mut body = v_flex()
             .size_full()
             .track_focus(&self.focus)
+            .capture_key_down(cx.listener(|p, event: &gpui::KeyDownEvent, _, cx| {
+                let key = &event.keystroke;
+                if key.key == "f"
+                    && key.modifiers.control
+                    && !key.modifiers.shift
+                    && !key.modifiers.alt
+                    && p.floating.is_none()
+                    && let Some(live) = &p.live
+                {
+                    live.update(cx, |v, cx| v.find(cx));
+                    cx.stop_propagation();
+                }
+            }))
             .child(self.tools(cx));
         if self.more_tools {
             body = body.child(self.extra_tools(cx));

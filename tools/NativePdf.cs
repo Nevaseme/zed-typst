@@ -99,8 +99,10 @@ namespace TypstTools {
                 }finally{handle.Free();}
             }finally{FPDF_ClosePage(pg);}
         }
-        static void Search(IntPtr doc,BinaryWriter output){
-            var input=new BinaryReader(Console.OpenStandardInput());
+        struct Box {
+            public double Left,Top,Right,Bottom;
+        }
+        static void Search(IntPtr doc,BinaryReader input,BinaryWriter output){
             int length=input.ReadInt32();
             Require(length>0&&length<=16384);
             byte[] bytes=input.ReadBytes(length);
@@ -117,7 +119,7 @@ namespace TypstTools {
                     if(text==IntPtr.Zero)continue;
                     try{
                         var line=new StringBuilder();
-                        var coords=new List<double[]>();
+                        var coords=new List<Box>();
                         var indexes=new List<int>();
                         int count=Math.Min(100000,FPDFText_CountChars(text));
                         float height=FPDF_GetPageHeightF(pg);
@@ -128,7 +130,7 @@ namespace TypstTools {
                             indexes.Add(coords.Count);
                             if(c>65535&&c<=0x10ffff){line.Append(Char.ConvertFromUtf32((int)c));indexes.Add(coords.Count);}
                             else line.Append((char)c);
-                            coords.Add(new[]{l,height-t});
+                            coords.Add(new Box{Left=l,Top=height-t,Right=r,Bottom=height-b});
                         }
                         string value=line.ToString();
                         for(int begin=0;hits.Count<5000;){
@@ -136,7 +138,16 @@ namespace TypstTools {
                             if(match<0)break;
                             int start=indexes[match];
                             begin=match+query.Length;
-                            hits.Add(new object[]{page,start,indexes[begin-1]+1,coords[start][0],coords[start][1]});
+                            int end=indexes[begin-1]+1;
+                            // Live only needs the hit bounds after a search, not a copy of the PDF.
+                            Box box=coords[start];
+                            for(int j=start+1;j<end;j++){
+                                var next=coords[j];
+                                box.Left=Math.Min(box.Left,next.Left); box.Top=Math.Min(box.Top,next.Top);
+                                box.Right=Math.Max(box.Right,next.Right); box.Bottom=Math.Max(box.Bottom,next.Bottom);
+                            }
+                            hits.Add(new object[]{page,start,end,coords[start].Left,coords[start].Top,
+                                new[]{box.Left,box.Top,box.Right,box.Bottom}});
                         }
                     }finally{FPDFText_ClosePage(text);}
                 }finally{FPDF_ClosePage(pg);}
@@ -158,7 +169,7 @@ namespace TypstTools {
                     FPDF_InitLibrary();
                     var doc=FPDF_LoadMemDocument64(handle.AddrOfPinnedObject(),(UIntPtr)length,IntPtr.Zero);
                     Require(doc!=IntPtr.Zero);
-                    try{if(search)Search(doc,output);else Frame(doc,index,width,output);}finally{FPDF_CloseDocument(doc);}
+                    try{if(search)Search(doc,path=="-"?reader:new BinaryReader(Console.OpenStandardInput()),output);else Frame(doc,index,width,output);}finally{FPDF_CloseDocument(doc);}
                 }finally{handle.Free();FPDF_DestroyLibrary();}
             }
         }

@@ -413,7 +413,7 @@ impl Preview {
                 .child(Button::new("out", "−").on_click(cx.listener(|p, _, _, cx| p.zoom(-1, cx))))
                 .child(Button::new("in", "+").on_click(cx.listener(|p, _, _, cx| p.zoom(1, cx))));
         }
-        if matches!(self.mode, Mode::Pdf | Mode::Edit | Mode::Draft) {
+        if matches!(self.mode, Mode::Live | Mode::Pdf | Mode::Edit | Mode::Draft) {
             row = row.child(
                 Button::new("find", "Find").on_click(cx.listener(|v, _, _, cx| {
                     if let Some(live) = &v.live {
@@ -632,7 +632,10 @@ impl Preview {
             self.restart(win, cx);
         } else {
             self.sync_task = None;
-            if let Some(session) = self.session.take() {
+            self.mapping_reply = None;
+            if mode != Mode::Edit
+                && let Some(session) = self.session.take()
+            {
                 session.stop(cx);
             }
             self.compile_pdf(win, false, cx);

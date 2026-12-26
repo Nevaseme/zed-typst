@@ -8,21 +8,25 @@ struct Paper {
     text: Vec<Glyph>,
     links: Vec<Destination>,
 }
-type Hit = (usize, usize, usize, f32, f32);
+type Hit = (usize, usize, usize, f32, f32, [f32; 4]);
 
 async fn pdf_worker(
     file: &std::path::Path,
     index: usize,
     width: u32,
     input: Option<Vec<u8>>,
-    search: bool,
+    query: Option<Vec<u8>>,
 ) -> Result<Vec<u8>> {
     use smol::io::AsyncWriteExt;
     use std::process::Stdio;
     let exe = application_dir()?.join("TypstTools.exe");
     let mut child = util::command::new_command(&exe)
         .current_dir(exe.parent().context("No app folder")?)
-        .arg(if search { "pdf-search" } else { "pdf-frame" })
+        .arg(if query.is_some() {
+            "pdf-search"
+        } else {
+            "pdf-frame"
+        })
         .arg(file)
         .arg(index.to_string())
         .arg(width.to_string())
@@ -31,13 +35,13 @@ async fn pdf_worker(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    if let Some(mut stream) = child.stdin.take()
-        && let Some(bytes) = input
-    {
-        stream
-            .write_all(&(bytes.len() as u32).to_le_bytes())
-            .await?;
-        stream.write_all(&bytes).await?;
+    if let Some(mut stream) = child.stdin.take() {
+        for bytes in input.into_iter().chain(query) {
+            stream
+                .write_all(&(bytes.len() as u32).to_le_bytes())
+                .await?;
+            stream.write_all(&bytes).await?;
+        }
         // On Windows child stdin buffers writes on a background thread.
         // Dropping it before flush can lose the length or the payload.
         stream.flush().await?;
@@ -72,7 +76,7 @@ fn decode_page(bytes: &[u8]) -> Result<(usize, pages::PageSize, Paper, &[u8])> {
 }
 
 async fn saved_page(path: PathBuf, index: usize, width: u32) -> Result<Rendered> {
-    let bytes = pdf_worker(&path, index, width, None, false).await?;
+    let bytes = pdf_worker(&path, index, width, None, None).await?;
     let (count, size, paper, data) = decode_page(&bytes)?;
     let stride = width as usize * 4;
     ensure!(
@@ -94,7 +98,7 @@ async fn saved_page(path: PathBuf, index: usize, width: u32) -> Result<Rendered>
     Ok((count, 0, Some((size, strips)), None, Some(paper)))
 }
 
-async fn live_text(server: Arc<LanguageServer>, source: PathBuf, index: usize) -> Result<Paper> {
+async fn live_pdf(server: Arc<LanguageServer>, source: PathBuf) -> Result<Vec<u8>> {
     use base64::Engine as _;
     let mut value = command(
         &server,
@@ -108,12 +112,29 @@ async fn live_text(server: Arc<LanguageServer>, source: PathBuf, index: usize) -
     };
     ensure!(
         data.len() <= 128 * 1024 * 1024,
-        "Document too large for Live selection"
+        "Document too large for Live search or selection"
     );
-    let bytes = base64::engine::general_purpose::STANDARD.decode(&data)?;
-    drop(data);
-    let result = pdf_worker(std::path::Path::new("-"), index, 0, Some(bytes), false).await?;
+    Ok(base64::engine::general_purpose::STANDARD.decode(&data)?)
+}
+
+async fn live_text(server: Arc<LanguageServer>, source: PathBuf, index: usize) -> Result<Paper> {
+    let bytes = live_pdf(server, source).await?;
+    let result = pdf_worker(std::path::Path::new("-"), index, 0, Some(bytes), None).await?;
     Ok(decode_page(&result)?.2)
+}
+
+async fn search_document(
+    server: Option<Arc<LanguageServer>>,
+    path: PathBuf,
+    query: String,
+) -> Result<Vec<Hit>> {
+    let (path, bytes) = if let Some(server) = server {
+        (PathBuf::from("-"), Some(live_pdf(server, path).await?))
+    } else {
+        (path, None)
+    };
+    let data = pdf_worker(&path, 0, 0, bytes, Some(query.into_bytes())).await?;
+    Ok(serde_json::from_slice(&data)?)
 }
 
 impl Paper {
@@ -166,6 +187,7 @@ impl Paper {
 
 struct Correction {
     page: usize,
+    position: (f32, f32),
     old: String,
     line: Option<String>,
     equation: Option<u32>,
@@ -176,6 +198,7 @@ struct Find {
     query: String,
     hits: Vec<Hit>,
     index: usize,
+    task: Option<Task<()>>,
 }
 struct Reading {
     focus: FocusHandle,
@@ -185,9 +208,11 @@ struct Reading {
     loading: Option<Task<()>>,
     want_copy: bool,
     edit: Option<smol::channel::Sender<String>>,
+    japanese: bool,
     pending: Option<Correction>,
     serial: u32,
     field: Option<Entity<Editor>>,
+    field_events: Option<Subscription>,
     initial: Option<String>,
     message: Option<SharedString>,
     find: Option<Find>,
@@ -195,6 +220,25 @@ struct Reading {
 }
 impl Reading {
     fn new(edit: Option<smol::channel::Sender<String>>, cx: &mut Context<Live>) -> Self {
+        if edit.is_some()
+            && let Some(local) = std::env::var_os("LOCALAPPDATA")
+        {
+            // Use Manager's language for the edit controls. Never read settings on a keystroke.
+            let language = cx.background_spawn(async move {
+                std::fs::read_to_string(PathBuf::from(local).join("ZedTypst").join("language"))
+                    .is_ok_and(|s| s.trim() == "ja")
+            });
+            cx.spawn(async move |this, cx| {
+                if language.await {
+                    this.update(cx, |v, cx| {
+                        v.reading.japanese = true;
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            })
+            .detach();
+        }
         Self {
             focus: cx.focus_handle(),
             anchor: None,
@@ -203,9 +247,11 @@ impl Reading {
             loading: None,
             want_copy: false,
             edit,
+            japanese: false,
             pending: None,
             serial: 0,
             field: None,
+            field_events: None,
             initial: None,
             message: None,
             find: None,
@@ -213,6 +259,10 @@ impl Reading {
         }
     }
     fn invalidate(&mut self) {
+        if let Some(find) = self.find.as_mut() {
+            *find = Find::default();
+            self.message = None;
+        }
         self.anchor = None;
         self.selection = None;
         self.loading = None;
@@ -221,6 +271,7 @@ impl Reading {
     }
     fn dismiss(&mut self) {
         self.invalidate();
+        self.field_events = None;
         self.field = None;
         self.initial = None;
         self.message = None;
@@ -253,11 +304,25 @@ impl Live {
         let Some((index, a, b)) = self.reading.selection else {
             return;
         };
-        let Some(map) = &page.paper else { return };
         if index != i {
             return;
         }
         let scale = width / self.layout.size(i).w;
+        if self.session.is_some()
+            && let Some(find) = &self.reading.find
+            && let Some(&(p, l, r, _, _, [x, y, right, bottom])) = find.hits.get(find.index)
+            && (p, l, r) == (index, a, b)
+            && right > x
+            && bottom > y
+        {
+            let bounds = Bounds::new(
+                origin + point(px(x * scale), px(y * scale)),
+                size(px((right - x) * scale), px((bottom - y) * scale)),
+            );
+            win.paint_quad(gpui::fill(bounds, gpui::rgba(0x1683ed55)));
+            return;
+        }
+        let Some(map) = &page.paper else { return };
         for g in map.text.get(a..b).unwrap_or_default() {
             if g.0 < 32 || g.3 <= g.1 || g.4 <= g.2 {
                 continue;
@@ -423,8 +488,14 @@ impl Live {
                     fallback = Some(text[..k].trim_end().to_owned());
                 }
             }
+            let mid = if click { start } else { (a + b - 1) / 2 };
+            let glyph = map.text[(a..b)
+                .filter(|&j| map.text[j].0 > 32)
+                .min_by_key(|&j| j.abs_diff(mid))
+                .unwrap_or(mid)];
             self.reading.pending = Some(Correction {
                 page: i + 1,
+                position: ((glyph.1 + glyph.3) / 2., (glyph.2 + glyph.4) / 2.),
                 old,
                 line,
                 equation,
@@ -452,7 +523,8 @@ impl Live {
             p.old,
             value,
             p.line,
-            p.equation
+            p.equation,
+            p.position
         ])
         .to_string();
         if message.len() > 16384 || edit.try_send(message).is_err() {
@@ -496,7 +568,8 @@ impl Live {
                 edit.old = literal.unwrap_or_default();
                 self.reading.initial = Some(edit.old.clone());
             } else if !applying {
-                if note.starts_with("原稿の本文と一致しません")
+                if (note.starts_with("原稿の本文と一致しません")
+                    || note.starts_with("The PDF and source position disagree"))
                     && let Some(prefix) = edit.fallback.take()
                 {
                     edit.old = prefix;
@@ -512,7 +585,7 @@ impl Live {
     }
 
     pub(super) fn find(&mut self, cx: &mut Context<Self>) {
-        if self.session.is_some() || self.reading.saving || self.reading.pending.is_some() {
+        if self.reading.saving || self.reading.pending.is_some() {
             return;
         }
         self.reading.dismiss();
@@ -535,7 +608,7 @@ impl Live {
         } else {
             (find.index + 1) % count
         };
-        let (p, a, b, x, y) = find.hits[find.index];
+        let (p, a, b, x, y, _) = find.hits[find.index];
         self.reading.message = Some(format!("{} / {count}", find.index + 1).into());
         self.reading.selection = Some((p, a, b));
         self.layout.jump(p, x, y);
@@ -554,7 +627,7 @@ impl Live {
                 return;
             }
             if value == find.query {
-                if self.reading.loading.is_some() {
+                if find.task.is_some() {
                     return;
                 }
                 self.next_hit(back, cx);
@@ -562,17 +635,22 @@ impl Live {
             }
             find.query = value.clone();
             find.hits.clear();
+            self.reading.selection = None;
             self.reading.message = Some("Searching…".into());
             let path = self.source.clone();
-            self.reading.loading = Some(cx.spawn(async move |this, cx| {
-                let result = pdf_worker(&path, 0, 0, Some(value.into_bytes()), true)
-                    .await
-                    .and_then(|b| Ok(serde_json::from_slice::<Vec<Hit>>(&b)?));
+            let revision = self.revision;
+            let server = self.session.as_ref().map(|s| s.server.clone());
+            let search = cx.background_spawn(search_document(server, path, value.clone()));
+            find.task = Some(cx.spawn(async move |this, cx| {
+                let result = search.await;
                 this.update(cx, |v, cx| {
-                    v.reading.loading = None;
                     let Some(find) = &mut v.reading.find else {
                         return;
                     };
+                    if revision != v.revision || find.query != value {
+                        return;
+                    }
+                    find.task = None;
                     match result {
                         Ok(hits) => {
                             log::debug!("PDF search hits={}", hits.len());
@@ -602,7 +680,9 @@ impl Live {
         let key = &event.keystroke;
         match key.key.as_str() {
             "c" if key.modifiers.control && self.reading.field.is_none() => self.copy(cx),
-            "f" if key.modifiers.control && self.session.is_none() => self.find(cx),
+            "f" if key.modifiers.control && !key.modifiers.shift && !key.modifiers.alt => {
+                self.find(cx)
+            }
             "escape" if !self.reading.saving => {
                 self.reading.dismiss();
                 win.focus(&self.reading.focus, cx);
@@ -627,6 +707,17 @@ impl Live {
                 e
             });
             win.focus(&field.focus_handle(cx), cx);
+            self.reading.field_events =
+                Some(cx.subscribe(&field, |view, _, event: &EditorEvent, cx| {
+                    if matches!(event, EditorEvent::Edited { .. }) {
+                        if let Some(find) = view.reading.find.as_mut() {
+                            *find = Find::default();
+                            view.reading.selection = None;
+                            view.reading.message = None;
+                        }
+                        cx.notify();
+                    }
+                }));
             self.reading.field = Some(field);
         }
         let mut wrap = v_flex().size_full().min_h_0();
@@ -639,7 +730,60 @@ impl Live {
             if let Some(label) = &self.reading.message {
                 wrap = wrap.child(div().px_2().text_sm().child(label.clone()));
             }
+            let japanese = self.reading.japanese && self.reading.pending.is_some();
             if let Some(field) = &self.reading.field {
+                if let Some(edit) = &self.reading.pending {
+                    let value = field.read(cx).text(cx);
+                    if value != edit.old && !value.trim().is_empty() {
+                        let (old, new) = pdf_source::diff_lines(&edit.old, &value);
+                        // Reserve room for the separator and padding. Full-width
+                        // characters need more space than Latin text.
+                        let em = old
+                            .chars()
+                            .chain(new.chars())
+                            .map(|c| if c.is_ascii() { 0.6 } else { 1.0 })
+                            .sum::<f32>()
+                            + 5.5;
+                        let inline = px(self.layout.width) >= win.rem_size() * em;
+                        let (group, direction) = if inline {
+                            (h_flex().gap_2(), IconName::ArrowRight)
+                        } else {
+                            (v_flex().items_center().gap_0p5(), IconName::ArrowDown)
+                        };
+                        // A passive separator, distinct from the zoom buttons.
+                        let arrow = h_flex()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .size(rems(1.125))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(cx.theme().colors().text_muted)
+                            .child(
+                                Icon::new(direction)
+                                    .size(IconSize::Small)
+                                    .color(Color::Muted),
+                            );
+                        let excerpt = |text: String, color: gpui::Hsla| {
+                            div()
+                                .min_w_0()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(color)
+                                .when(!inline, |d| d.w_full())
+                                .child(text)
+                        };
+                        wrap = wrap.child(
+                            group
+                                .w_full()
+                                .px_2()
+                                .py_1()
+                                .text_sm()
+                                .child(excerpt(old, cx.theme().status().deleted_background))
+                                .child(arrow)
+                                .child(excerpt(new, cx.theme().status().created_background)),
+                        );
+                    }
+                }
                 row = row.child(
                     div()
                         .flex_1()
@@ -660,6 +804,8 @@ impl Live {
                         "commit",
                         if self.reading.find.is_some() {
                             "Find next"
+                        } else if japanese {
+                            "適用して保存"
                         } else {
                             "Apply and save"
                         },
@@ -670,7 +816,7 @@ impl Live {
             }
             wrap = wrap.child(
                 row.child(
-                    Button::new("close-field", "Close")
+                    Button::new("close-field", if japanese { "閉じる" } else { "Close" })
                         .disabled(self.reading.saving)
                         .on_click(cx.listener(|v, _, win, cx| {
                             v.reading.dismiss();

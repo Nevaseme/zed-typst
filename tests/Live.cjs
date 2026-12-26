@@ -90,6 +90,16 @@ async function checkPdf() {
     assert.equal(hits.length,1);
     assert.equal(hits[0][0],1);
     assert.equal(second.text.slice(hits[0][1],hits[0][2]), "Alpha");
+    const lookup = query => JSON.parse(run(["pdf-search","-","0","0"],
+        Buffer.concat([pack(pdf),pack(Buffer.from(query))])));
+    const live = lookup("alpha");
+    assert.equal(live.length,1);
+    assert.deepEqual(live[0].slice(0,5),hits[0].slice(0,5));
+    assert.ok(live[0][5][2]>live[0][5][0] && live[0][5][3]>live[0][5][1]);
+    assert.deepEqual(lookup("not on any page"),[]);
+    const unsaved = lookup("UnsavedBeta");
+    assert.equal(unsaved.length,1);
+    assert.equal(unsaved[0][0],1);
     // A broken pipe must not silently turn "alphabet" into a hit for "alpha".
     const truncated = pack(Buffer.from("alphabet")).subarray(0, 4 + 5);
     assert.throws(() => run(["pdf-search",saved,"0","0"],truncated),
@@ -142,6 +152,10 @@ async function run() {
         contentChanges:[{text:source("243af2")}]}});
     await until(() => frame > previous, "unsaved update");
     await checkPage("243af2");
+    const priorSearch = frame;
+    send({method:"textDocument/didChange",params:{textDocument:{uri,version:3},
+        contentChanges:[{text:source("243af2")+"\n\nUnsavedBeta"}]}});
+    await until(() => frame>priorSearch,"unsaved search input");
     await checkPdf();
     assert.equal(fs.readFileSync(chapter,"utf8"),original);
 
@@ -167,6 +181,17 @@ async function run() {
     assert.equal(decodeURIComponent(last.uri).toLowerCase(),decodeURIComponent(uri).toLowerCase());
     assert.equal(last.selection.start.line,0);
     assert.ok(last.takeFocus);
+    // "Alpha preview" also occurs in the main file, on the same page.
+    // A second point must resolve to the other file and row.
+    jump = null;
+    positions.length = 0;
+    await command("tinymist.scrollPreview",id,{event:"panelScrollTo",filepath:main,line:4,character:2});
+    await until(() => jump, "second source location");
+    socket.send("src-point " + JSON.stringify({page_no:jump[0],x:jump[1]+3,y:jump[2]-4}));
+    await until(() => positions.length, "reverse jump to duplicate text");
+    const other = positions.at(-1);
+    assert.equal(decodeURIComponent(other.uri).toLowerCase(),decodeURIComponent(pathToFileURL(main).href).toLowerCase());
+    assert.equal(other.selection.start.line,4);
     await command("tinymist.doKillPreview",id);
     console.log("PASS native Live protocol, in-memory SVG, unsaved include and both jump directions");
 }

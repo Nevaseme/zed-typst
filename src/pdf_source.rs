@@ -10,6 +10,108 @@ pub(super) struct Target {
     pub span: Range<usize>,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct SourcePoint {
+    pub file: PathBuf,
+    pub row: u32,
+    pub col: u32,
+}
+
+// Tinymist reports an insertion point in UTF-16. It can lie immediately
+// after the last glyph. A source point never authorizes editing code.
+pub(super) fn locate_mapped(
+    files: Vec<(PathBuf, String)>,
+    value: &str,
+    point: &SourcePoint,
+    replacement: Option<&str>,
+) -> Result<Target> {
+    const MISMATCH: &str = "The PDF and source position disagree. Refresh or edit the source.";
+    ensure!(
+        !value.trim().is_empty() && value.len() <= 2048 && !value.chars().any(char::is_control),
+        "{MISMATCH}"
+    );
+    let (file, source) = files
+        .into_iter()
+        .find(|(path, _)| path == &point.file)
+        .ok_or_else(|| anyhow::anyhow!("{MISMATCH}"))?;
+    let base = if point.row == 0 {
+        0
+    } else {
+        source
+            .match_indices('\n')
+            .nth(point.row as usize - 1)
+            .ok_or_else(|| anyhow::anyhow!("{MISMATCH}"))?
+            .0
+            + 1
+    };
+    let row = source[base..].split('\n').next().unwrap();
+    let mut col = point.col;
+    let mut offset = 0;
+    for c in row.chars() {
+        if col == 0 {
+            break;
+        }
+        col = col
+            .checked_sub(c.len_utf16() as u32)
+            .ok_or_else(|| anyhow::anyhow!("{MISMATCH}"))?;
+        offset += c.len_utf8();
+    }
+    ensure!(col == 0, "{MISMATCH}");
+    let mixed = value.chars().any(japanese) && value.chars().any(western);
+    let (needle, _) = compact(value, mixed);
+    let (line, removed) = compact(row, mixed);
+    let mut found = None;
+    let mut cursor = 0;
+    while let Some(next) = line[cursor..].find(needle.as_ref()) {
+        let start = cursor + next;
+        let end = start + needle.len();
+        let left = start + removed.partition_point(|&n| n <= start);
+        let right = end + removed.partition_point(|&n| n < end);
+        if left > offset {
+            break;
+        }
+        if right >= offset {
+            ensure!(found.is_none(), "{AMBIGUOUS}");
+            found = Some(base + left..base + right);
+        }
+        cursor = start + needle.chars().next().unwrap().len_utf8();
+    }
+    let span = found.ok_or_else(|| anyhow::anyhow!("{MISMATCH}"))?;
+    ensure!(
+        plain(&source, &span),
+        "Edit generated text or code in the source."
+    );
+    validate_replacement(Target { file, source, span }, replacement)
+}
+
+// Keep the first changed characters in view even for a long equation.
+pub(super) fn diff_lines(old: &str, new: &str) -> (String, String) {
+    let shared = old
+        .chars()
+        .zip(new.chars())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let start = if old.chars().count().max(new.chars().count()) <= 72 {
+        0
+    } else {
+        shared.saturating_sub(12)
+    };
+    let excerpt = |s: &str| {
+        let mut chars = s.chars().skip(start);
+        let mut out = if start > 0 {
+            "…".to_string()
+        } else {
+            String::new()
+        };
+        out.extend(chars.by_ref().take(72));
+        if chars.next().is_some() {
+            out.push('…');
+        }
+        out
+    };
+    (excerpt(old), excerpt(new))
+}
+
 fn literal(node: &LinkedNode<'_>, span: &Range<usize>) -> bool {
     use SyntaxKind::*;
     match node.kind() {
@@ -139,6 +241,10 @@ pub(super) fn locate_with_line(
     let target = target.ok_or_else(|| {
         anyhow::anyhow!("原稿の本文と一致しません。短い範囲を選ぶか、原稿で編集してください。")
     })?;
+    validate_replacement(target, replacement)
+}
+
+fn validate_replacement(target: Target, replacement: Option<&str>) -> Result<Target> {
     if let Some(new) = replacement {
         ensure!(
             new != &target.source[target.span.clone()]
@@ -300,6 +406,63 @@ mod tests {
         locate_with_line(files, value, None, replacement)
     }
 
+    #[test]
+    fn mapped_text_requires_the_exact_file_and_utf16_position() {
+        let doc = "Same line\n\n😀 前半 同じ行 同じ行\nSame line";
+        let file = PathBuf::from("章.typ");
+        let files = || {
+            vec![
+                (file.clone(), doc.to_string()),
+                ("other.typ".into(), doc.to_string()),
+            ]
+        };
+        let hint = |row, col| SourcePoint {
+            file: file.clone(),
+            row,
+            col,
+        };
+        let t = locate_mapped(files(), "Same line", &hint(3, 3), Some("New")).unwrap();
+        assert_eq!(t.file, file);
+        assert_eq!(t.span.start, doc.rfind("Same line").unwrap());
+        let t = locate_mapped(files(), "同じ行", &hint(2, 11), None).unwrap();
+        assert_eq!(t.span.start, doc.rfind("同じ行").unwrap());
+        for pos in [hint(1, 0), hint(2, 1), hint(2, 2), hint(3, 20)] {
+            assert!(locate_mapped(files(), "同じ行", &pos, None).is_err());
+        }
+        let p = SourcePoint {
+            file: "main.typ".into(),
+            row: 0,
+            col: 6,
+        };
+        for (text, old) in [
+            ("Code #name\nLiteral ALPHA", "ALPHA"),
+            ("Code #name", "name"),
+        ] {
+            assert!(locate_mapped(vec![(p.file.clone(), text.into())], old, &p, None).is_err());
+        }
+        let text = "Ru/CeO₂触媒上でのCO₂の水素化#refno(1)。";
+        let t = locate_mapped(
+            vec![(p.file.clone(), text.into())],
+            "CeO₂ 触媒",
+            &p,
+            Some("触媒"),
+        )
+        .unwrap();
+        assert_eq!(&t.source[t.span], "CeO₂触媒");
+        assert!(locate_mapped(files(), "Same line", &hint(0, 2), Some("#read(\"x\")")).is_err());
+    }
+    #[test]
+    fn diff_focuses_the_changed_characters_even_in_long_lines() {
+        let prefix = "文".repeat(320);
+        let before = format!("{prefix}😀 水素化反応");
+        let after = format!("{prefix}😀 酸化反応");
+        let (old, new) = diff_lines(&before, &after);
+        assert!(old.chars().count() < 100 && old.contains("😀 水素"));
+        assert!(new.contains("😀 酸化"));
+        assert_eq!(diff_lines("ABC", "ABCD"), ("ABC".into(), "ABCD".into()));
+        let short = "Repeated study report";
+        assert_eq!(diff_lines(short, &format!("{short}z")).0, short);
+    }
     #[test]
     fn equation_label_must_be_separate_from_the_text() {
         let row = |body: &str, left: f32| {

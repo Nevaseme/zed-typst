@@ -25,6 +25,8 @@ To replace Zed later, open **More → Install in existing Zed…** in Manager an
 
 In Typst, drag over text on a page and press **Ctrl+C** to copy it. Use **Ctrl+click** to open a link in Live. **Window** moves the preview to another window. **Dock** or closing that window brings it back.
 
+In **Live**, choose **Find** or press **Ctrl+F** while the preview has focus to search the whole document, including unsaved edits. Use **Enter** for the next match, **Shift+Enter** for the previous one, and **Esc** to close.
+
 For Markdown math, use `$E=mc^2$` in a paragraph, or put `$$` on separate lines above and below a formula.
 
 ### Work with the saved document
@@ -34,7 +36,7 @@ Save your source first. These views update when you save.
 | View | What you can do |
 | --- | --- |
 | **PDF** | Check pagination, use **Find** to search, or export a copy with **Save PDF**. |
-| **Edit PDF** | Click text or select part of a line. Check the source file and line, make your correction, then choose **Apply and save**. |
+| **Edit PDF** | Click text or select part of a line to edit it. Check the file, line number and proposed change, then choose **Apply and save**. |
 | **Draft** | Replace images and supported figures with placeholders while writing. |
 | **Low RAM** | Read one page at a time. Return to **Live** to resume completions and diagnostics. |
 
