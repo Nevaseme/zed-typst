@@ -10,11 +10,13 @@ struct Page {
     revision: u64,
     resolution: u32,
     hash: u64,
+    scene: Option<Box<pages::Scene>>,
     image: Arc<RenderImage>,
     painted: Cell<bool>,
 }
 
 pub(super) struct Live {
+    origin: (WeakEntity<Preview>, gpui::AnyWindowHandle),
     viewport: Bounds<Pixels>,
     scale: f32,
     layout: Layout,
@@ -51,6 +53,7 @@ impl Live {
         port: u16,
         ready: Arc<AtomicBool>,
         follow: bool,
+        origin: (WeakEntity<Preview>, gpui::AnyWindowHandle),
         cx: &mut Context<Self>,
     ) -> Self {
         let (sender, receiver) = smol::channel::bounded::<String>(8);
@@ -108,6 +111,7 @@ impl Live {
         })
         .detach();
         Self {
+            origin,
             viewport: Bounds::default(),
             scale: 1.,
             layout: Layout::new(),
@@ -207,7 +211,11 @@ impl Live {
             loop {
                 let Ok(Some((index, width, revision, server, path, previous))) = this.update(cx, |v, _| {
                     let (index, width, rev) = v.next()?;
-                    let previous = v.pages.get(&index).filter(|p| p.resolution == width).map(|p| p.hash);
+                    // Move the parsed tree into the worker so replacing thousands of
+                    // glyphs does not run their destructors on the window thread.
+                    let previous = v.pages.get_mut(&index)
+                        .filter(|p| p.resolution == width)
+                        .map(|p| (p.hash, p.scene.take(), p.image.clone()));
                     Some((index, width, rev, v.session.server.clone(), v.source.clone(), previous))
                 }) else {
                     break;
@@ -221,7 +229,7 @@ impl Live {
                         let total = value["total_pages"].as_u64().context("Missing page count")? as usize;
                         ensure!(total <= MAX_PAGES, "Too many pages");
                         if index >= total {
-                            return anyhow::Ok((total, 0, None));
+                            return anyhow::Ok((total, 0, None, None));
                         }
                         let item = &mut value["items"][0];
                         ensure!(item["page"].as_u64() == Some(index as u64), "Unexpected page");
@@ -230,16 +238,26 @@ impl Live {
                         let mut hasher = std::hash::DefaultHasher::new();
                         data.hash(&mut hasher);
                         let hash = hasher.finish();
-                        if previous == Some(hash) {
-                            return Ok((total, hash, None));
+                        if previous.as_ref().is_some_and(|p| p.0 == hash) {
+                            return Ok((total, hash, None, previous.and_then(|p| p.1)));
                         }
-                        let bitmap = pages::rasterize(&data, width)?;
+                        let prior = previous.as_ref().and_then(|(_, scene, image)| {
+                            Some((scene.as_deref()?, image.as_bytes(0)?))
+                        });
+                        let raster_start = Instant::now();
+                        let bitmap = pages::rasterize(&data, width, prior)?;
+                        log::trace!(
+                            "Live raster page={} partial={} export={:.1}ms draw={:.1}ms",
+                            index + 1, bitmap.reused,
+                            raster_start.duration_since(start).as_secs_f64() * 1000.,
+                            raster_start.elapsed().as_secs_f64() * 1000.
+                        );
                         let buf = image::RgbaImage::from_raw(bitmap.width, bitmap.height, bitmap.bgra).context("Invalid bitmap")?;
                         let image = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
-                        Ok((total, hash, Some((bitmap.size, image))))
+                        Ok((total, hash, Some((bitmap.size, image)), bitmap.scene))
                     })
                     .await;
-                let (total, hash, image) = match result {
+                let (total, hash, image, scene) = match result {
                     Ok(data) => {
                         failures = 0;
                         data
@@ -282,6 +300,7 @@ impl Live {
                                     revision,
                                     resolution: width,
                                     hash,
+                                    scene,
                                     image,
                                     painted: Cell::new(false),
                                 },
@@ -292,6 +311,7 @@ impl Live {
                             cx.notify();
                         } else if let Some(page) = v.pages.get_mut(&index) {
                             page.revision = revision;
+                            page.scene = scene;
                         }
                         if count_changed {
                             cx.notify();
@@ -325,6 +345,11 @@ impl Live {
             let keep =
                 index < self.layout.total && index >= first.saturating_sub(1) && index <= end + 1;
             if keep {
+                // Keep parsed data for at most two visible pages. Adjacent
+                // pages retain only their display bitmap.
+                if index < first || index > end.min(first + 1) {
+                    p.scene = None;
+                }
                 retained += p.image.as_bytes(0).map_or(0, <[u8]>::len);
             } else {
                 cx.drop_image(p.image.clone(), None);
@@ -408,10 +433,39 @@ impl Live {
                 .is_some_and(|p| p.revision == self.revision)
         {
             let pos = json!({"page_no":index+1,"x":x,"y":y});
-            if self.sender.try_send(format!("src-point {pos}")).is_ok() {
-                self.clicked = Some(Instant::now());
-                log::debug!("Live click {pos}");
-            }
+            // Zed opens window/showDocument in the active pane. Finish the mouse
+            // dispatch and restore the source pane before asking for the jump.
+            cx.stop_propagation();
+            let (preview, owner) = self.origin.clone();
+            let view = cx.weak_entity();
+            cx.defer(move |cx| {
+                owner
+                    .update(cx, |_, win, cx| {
+                        let Some(preview) = preview.upgrade() else {
+                            return;
+                        };
+                        let p = preview.read(cx);
+                        if p.live
+                            .as_ref()
+                            .is_none_or(|v| v.entity_id() != view.entity_id())
+                        {
+                            return;
+                        }
+                        let workspace = p.workspace.upgrade();
+                        let editor = p.editor.upgrade().or_else(|| p.root_editor(cx));
+                        if let (Some(ws), Some(editor)) = (workspace, editor) {
+                            ws.update(cx, |ws, cx| ws.activate_item(&editor, true, true, win, cx));
+                        }
+                        view.update(cx, |v, _| {
+                            if v.visible && v.sender.try_send(format!("src-point {pos}")).is_ok() {
+                                v.clicked = Some(Instant::now());
+                                log::debug!("Live click {pos}");
+                            }
+                        })
+                        .ok();
+                    })
+                    .ok();
+            });
         }
     }
     fn measure(&mut self, rect: Bounds<Pixels>, scale: f32, cx: &mut Context<Self>) {

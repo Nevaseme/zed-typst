@@ -89,8 +89,8 @@ $link=@'
             SettingsPageItem::SubPageLink(SubPageLink {
                 title: "Zed Typst".into(),
                 r#type: Default::default(),
-                description: Some("Edit PDF, Draft and Low RAM".into()),
-                search_aliases: &["Typst", "Edit PDF", "Draft", "Low RAM"],
+                description: Some("Live preview, Edit PDF, Draft and Low RAM".into()),
+                search_aliases: &["Typst", "Live preview", "WebView2", "GPUI", "Edit PDF", "Draft", "Low RAM"],
                 json_path: None, in_json: false, files: USER,
                 render: crate::typst_features::render,
             }),

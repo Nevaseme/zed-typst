@@ -77,6 +77,7 @@ internal sealed class MainForm:Form {
         features=new ToolStripMenuItem(I18n.T("試験機能","Preview features"));
         options.Items.Add(features);
         Option("edit-pdf","Edit PDF");Option("draft","Draft");Option("low-ram","Low RAM");
+        Option("native-live",I18n.T("Live を Rust で描画（オフで WebView2）","Native Live preview (off for WebView2)"));
         Item(I18n.English?"日本語":"English",SwitchLanguage);
         options.Items.Add(new ToolStripSeparator());
         Item(I18n.T("エディタのショートカットを作成","Create desktop shortcut"),()=>{
@@ -142,6 +143,19 @@ internal sealed class MainForm:Form {
                 throw new Exception("Wrong double-click or Manager launch behavior");
             if(!menu.Visible||primary.Right>before.Width||!Text.Contains("Manager "+Manager.AppVersion))
                 throw new Exception("Install layout or Manager version");
+            string file=Path.Combine(Manager.Root,"features","native-live.off");
+            ToolStripMenuItem renderer=null;
+            foreach(ToolStripMenuItem item in features.DropDownItems)
+                if((string)item.Tag==file)renderer=item;
+            if(renderer==null)throw new Exception("Missing renderer preference");
+            bool initial=!File.Exists(file);
+            renderer.Checked=initial;
+            renderer.PerformClick();
+            if(renderer.Checked==initial||File.Exists(file)!=initial)
+                throw new Exception("Renderer preference was not saved");
+            renderer.PerformClick();
+            if(renderer.Checked!=initial||File.Exists(file)==initial)
+                throw new Exception("Renderer preference was not restored");
             WindowState=FormWindowState.Minimized;
             Size minimized=ClientSize;
             RefreshState();

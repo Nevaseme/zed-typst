@@ -514,7 +514,7 @@ struct Preview {
     idle_task: Option<Task<()>>,
     sleeping: bool,
     more_tools: bool,
-    features: [bool; 3],
+    features: [bool; 4],
     session: Option<Session>,
     surface: Option<Rc<Surface>>,
     live: Option<Entity<Live>>,
@@ -546,6 +546,7 @@ impl Preview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let features = settings_ui::typst_features::enabled();
         let mut this = Self {
             focus: cx.focus_handle(),
             root,
@@ -557,11 +558,11 @@ impl Preview {
             idle_task: None,
             sleeping: false,
             more_tools: false,
-            features: settings_ui::typst_features::enabled(),
+            features,
             session: None,
             surface: None,
             live: None,
-            web: false,
+            web: !settings_ui::typst_features::native_live(&features),
             generation: 0,
             status: "".into(),
             failed: false,
@@ -583,6 +584,13 @@ impl Preview {
         cx.observe_window_activation(window, |p, window, cx| {
             if window.is_window_active() {
                 p.features = settings_ui::typst_features::enabled();
+                let web = !settings_ui::typst_features::native_live(&p.features);
+                if web != p.web {
+                    p.web = web;
+                    if p.mode == Mode::Live && !p.sleeping {
+                        p.restart(window, cx);
+                    }
+                }
                 cx.notify();
             }
         })
@@ -845,7 +853,8 @@ impl Preview {
                             if let Some(surface) = surface {
                                 this.mount(surface, cx);
                             } else {
-                                let view = cx.new(|cx| Live::new(session.clone(), path, port, ready.clone(), this.follow, cx));
+                                let origin = (cx.weak_entity(), owner);
+                                let view = cx.new(|cx| Live::new(session.clone(), path, port, ready.clone(), this.follow, origin, cx));
                                 if let Some(handle) = this.floating {
                                     handle
                                         .update(cx, |f, _, cx| {
@@ -911,6 +920,9 @@ impl Preview {
     fn toggle_renderer(&mut self, win: &mut Window, cx: &mut Context<Self>) {
         if self.mode == Mode::Live {
             self.web = !self.web;
+            self.pdf_note = settings_ui::typst_features::set_native_live(!self.web)
+                .err()
+                .map(|e| format!("Preview changed, but could not save the preference: {e}").into());
             self.restart(win, cx);
         }
     }

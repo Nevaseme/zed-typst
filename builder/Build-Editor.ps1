@@ -21,6 +21,12 @@ $env:CARGO_TERM_COLOR='never'
 $env:CARGO_INCREMENTAL='0'
 $env:CARGO_PROFILE_RELEASE_LTO='off'
 $env:CARGO_PROFILE_RELEASE_OPT_LEVEL='1'
+# Keep the fast editor build. Optimize the SVG parser and the CPU rasterizer
+# that run after each edit, including the non-cached fallback for figures.
+$renderOptions=foreach($crate in 'usvg','svgtypes','tiny-skia-path','tiny-skia','resvg'){
+    '--config'
+    "profile.release.package.$crate.opt-level=3"
+}
 $env:CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_OPT_LEVEL='0'
 $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS='16'
 $env:CARGO_PROFILE_RELEASE_DEBUG='0'
@@ -42,11 +48,11 @@ if($LASTEXITCODE){throw 'Toolchain installation failed'}
 Push-Location $src
 try{
     $elapsed=[Diagnostics.Stopwatch]::StartNew()
-    cargo build --release --timings -j $Jobs -p zed --bin zed -p cli --bin cli
+    cargo build --release --timings -j $Jobs -p zed --bin zed -p cli --bin cli @renderOptions
     if($LASTEXITCODE -and !$MeasureOnly -and $env:RUSTC_WRAPPER -eq 'sccache'){
         Write-Warning 'Cached build failed. Retrying Cargo once without sccache.'
         Remove-Item Env:RUSTC_WRAPPER
-        cargo build --release --timings -j $Jobs -p zed --bin zed -p cli --bin cli
+        cargo build --release --timings -j $Jobs -p zed --bin zed -p cli --bin cli @renderOptions
     }
     if($LASTEXITCODE){throw 'Zed build failed'}
     $seconds=[Math]::Round($elapsed.Elapsed.TotalSeconds,1)

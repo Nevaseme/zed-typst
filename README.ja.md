@@ -24,7 +24,7 @@ $$
 
 ## Typst
 
-**Ctrl+, → General → Zed Typst** または Manager の **その他 → 試験機能** で、Edit PDF・Draft・Low RAM を個別に表示・非表示にできます。初期状態ではすべて表示します。変更後はエディタに戻ってください。Low RAM の使用中は解除ボタンが残ります。
+**Ctrl+, → General → Zed Typst → Native Live preview** または Manager の **その他 → 試験機能 → Live を Rust で描画** で、Live の描画方式を変更できます。オフにすると WebView2 になります。変更後はエディタに戻ってください。同じ設定画面で Edit PDF・Draft・Low RAM を個別に非表示にできます。使用中の Low RAM の解除ボタンは残ります。
 
 **Window** で別ウィンドウに移し、**Dock** または別ウィンドウの閉じるボタンでタブに戻せます。
 
@@ -38,7 +38,7 @@ $$
 | Draft | 保存時 | 画像や CeTZ・Fletcher の図を枠で代用します。改ページや寸法は PDF で確認してください。 |
 | Low RAM | 保存時 | 1 ページずつ表示します。‹ と › で移動します。Tinymist の補完と診断は Live に戻すと再開します。 |
 
-Live は Rust と GPUI で描画します。文字を選択・コピーする場合や、リンクを開く場合、表示が崩れる場合は **Tools → Web preview** に切り替えてください。**Tools → Native preview** で戻せます。PDF・Edit PDF・Draft は引き続き WebView2 を使います。
+Live は初期設定で Rust と GPUI を使います。文字選択・コピー・リンク操作には **Tools → Web preview** を選びます。**Tools → Native preview** で戻せます。選択は再起動後も残ります。PDF・Edit PDF・Draft は引き続き WebView2 を使います。
 
 Follow がオンの Live タブは、同じペインの別タブを表示して 2 分経つとプレビューを停止します。タブに戻ると自動で再開します。別ウィンドウや PDF の編集中には停止しません。
 

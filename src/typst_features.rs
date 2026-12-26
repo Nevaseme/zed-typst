@@ -3,7 +3,8 @@ use crate::SettingsWindow;
 use gpui::{ScrollHandle, prelude::*};
 use ui::{Checkbox, ToggleState, prelude::*};
 
-const OPTIONS: [(&str, &str, &str); 3] = [
+const NATIVE: &str = "native-live";
+const OPTIONS: [(&str, &str, &str); 4] = [
     (
         "edit-pdf",
         "Edit PDF",
@@ -19,6 +20,11 @@ const OPTIONS: [(&str, &str, &str); 3] = [
         "Low RAM",
         "Pause Tinymist and display one rendered page at a time.",
     ),
+    (
+        NATIVE,
+        "Native Live preview",
+        "Use Rust and GPUI. Turn off to use WebView2 for text selection and links.",
+    ),
 ];
 
 fn path(name: &str) -> Option<std::path::PathBuf> {
@@ -30,7 +36,27 @@ fn path(name: &str) -> Option<std::path::PathBuf> {
     )
 }
 
-pub fn enabled() -> [bool; 3] {
+pub fn native_live(flags: &[bool; 4]) -> bool {
+    flags[3]
+}
+
+pub fn set_native_live(value: bool) -> std::io::Result<()> {
+    set_enabled(NATIVE, value)
+}
+
+fn set_enabled(name: &str, enabled: bool) -> std::io::Result<()> {
+    let file = path(name).ok_or_else(|| std::io::Error::other("Missing LOCALAPPDATA"))?;
+    if enabled {
+        return match std::fs::remove_file(file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        };
+    }
+    std::fs::create_dir_all(file.parent().unwrap())?;
+    std::fs::write(file, b"")
+}
+
+pub fn enabled() -> [bool; 4] {
     OPTIONS.map(|(name, _, _)| !path(name).is_some_and(|p| p.is_file()))
 }
 
@@ -67,16 +93,10 @@ pub(crate) fn render(
                             Checkbox::new(ElementId::from(name), state)
                                 .label(title)
                                 .on_click(cx.listener(move |_, next: &ToggleState, _, cx| {
-                                    if let Some(file) = path(name) {
-                                        let result = if *next == ToggleState::Selected {
-                                            std::fs::remove_file(file)
-                                        } else {
-                                            std::fs::create_dir_all(file.parent().unwrap())
-                                                .and_then(|_| std::fs::write(file, b""))
-                                        };
-                                        if let Err(e) = result {
-                                            eprintln!("Could not save {name}: {e}");
-                                        }
+                                    if let Err(e) =
+                                        set_enabled(name, *next == ToggleState::Selected)
+                                    {
+                                        eprintln!("Could not save {name}: {e}");
                                     }
                                     cx.notify();
                                 })),
