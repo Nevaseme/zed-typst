@@ -31,6 +31,7 @@ impl Page {
 
 pub(super) struct Live {
     origin: (WeakEntity<Preview>, gpui::AnyWindowHandle),
+    window: Option<gpui::AnyWindowHandle>,
     viewport: Bounds<Pixels>,
     scale: f32,
     layout: Layout,
@@ -126,6 +127,7 @@ impl Live {
         .detach();
         Self {
             origin,
+            window: None,
             viewport: Bounds::default(),
             scale: 1.,
             layout: Layout::new(),
@@ -150,6 +152,7 @@ impl Live {
     }
     pub(super) fn hide(&mut self) {
         self.visible = false;
+        self.window = None;
         self.pending = None;
         self.drag = None;
     }
@@ -184,6 +187,25 @@ impl Live {
                 cx.notify();
             }
         }
+    }
+    fn request_paint(&self, cx: &mut Context<Self>) {
+        cx.notify();
+        let Some(handle) = self.window else { return };
+        // Request a normal paint on the window currently showing this page.
+        // Windows can merge this with the editor's pending paint. GPUI still
+        // owns the frame rate, layout, focus and presentation.
+        let _ = handle.update(cx, |_, window, _| {
+            use windows::Win32::{Foundation::HWND, Graphics::Gdi::InvalidateRect};
+            if let Ok(handle) = HasWindowHandle::window_handle(window)
+                && let RawWindowHandle::Win32(raw) = handle.as_raw()
+            {
+                // SAFETY: Only invalidate our own live HWND on the UI thread.
+                // A normal GPUI frame will still run if the request fails.
+                unsafe {
+                    let _ = InvalidateRect(Some(HWND(raw.hwnd.get() as *mut _)), None, false);
+                }
+            }
+        });
     }
     fn resolution(&self) -> u32 {
         // Quantise by 32 physical pixels to avoid rerasterizing on every
@@ -329,7 +351,7 @@ impl Live {
                                 old.release(v.pages.get(&index),cx);
                             }
                             log::trace!("Live rendered page {}/{} width={} rev={} in {:.1}ms", index + 1, total, width, revision, start.elapsed().as_secs_f64() * 1000.);
-                            cx.notify();
+                            v.request_paint(cx);
                         } else if let Some(page) = v.pages.get_mut(&index) {
                             page.revision = revision;
                             page.scene = scene;
@@ -571,7 +593,8 @@ impl Live {
 }
 
 impl Render for Live {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window = Some(Window::window_handle(window));
         if !self.visible {
             self.visible = true;
             self.refresh(cx);
