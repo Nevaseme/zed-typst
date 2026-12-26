@@ -4,6 +4,7 @@ use anyhow::{Context as _, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use resvg::{tiny_skia, usvg};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub const GAP: f32 = 10.;
 pub const MAX_PAGES: usize = 100_000;
@@ -170,10 +171,183 @@ pub fn parse_jump(data: &[u8]) -> Option<(usize, f32, f32)> {
     (index < MAX_PAGES && x.is_finite() && y.is_finite()).then_some((index, x, y))
 }
 
-// Keep a parsed page only for ordinary text and line art. Images, effects,
-// masks, unusual transforms and unbounded path data use normal full rendering.
+const MAX_SVG: usize = 512 * 1024;
+const SCENE_BUDGET: usize = 2 * 1024 * 1024;
+const XLINK: &str = "http://www.w3.org/1999/xlink";
+
+// Typst exports self-contained groups followed by a dictionary of glyph paths.
+// Only index this subset. CSS, nested viewports, ids outside the dictionary or
+// references between groups would invalidate the independence of the pieces.
+struct PageSource {
+    header: String,
+    parts: Vec<String>,
+    glyphs: BTreeMap<String, String>,
+}
+
+impl PageSource {
+    fn read(doc: &usvg::roxmltree::Document<'_>) -> Option<Self> {
+        let root = doc.root_element();
+        let text = doc.input_text();
+        if !root.has_tag_name("svg")
+            || root
+                .attributes()
+                .any(|a| !matches!(a.name(), "viewBox" | "width" | "height"))
+            || !root.attribute("width")?.ends_with("pt")
+            || !root.attribute("height")?.ends_with("pt")
+            || text.contains("<!")
+        {
+            return None;
+        }
+        let defs = root.last_element_child()?;
+        if !defs.has_tag_name("defs") || defs.attributes().len() != 0 {
+            return None;
+        }
+        let mut glyphs = BTreeMap::new();
+        for glyph in defs.children().filter(|n| n.is_element()) {
+            let id = glyph.attribute("id")?;
+            let path = glyph.first_element_child()?;
+            if !glyph.has_tag_name("symbol")
+                || glyph.attribute("overflow") != Some("visible")
+                || glyph.attributes().len() != 2
+                || !id.starts_with('g')
+                || id.len() > 65
+                || !id.bytes().all(|b| b.is_ascii_alphanumeric())
+                || !path.has_tag_name("path")
+                || path.attribute("d").is_none()
+                || path.attributes().len() != 1
+                || path.has_children()
+                || path.next_sibling().is_some()
+                || glyphs
+                    .insert(id.to_owned(), text.get(glyph.range())?.to_owned())
+                    .is_some()
+            {
+                return None;
+            }
+        }
+        let mut parts = Vec::new();
+        for group in root
+            .children()
+            .filter(|n| n.is_element())
+            .take_while(|n| *n != defs)
+        {
+            // usvg emits at most one root node for each path or group.
+            if !matches!(group.tag_name().name(), "path" | "g") {
+                return None;
+            }
+            for n in group.descendants().filter(|n| n.is_element()) {
+                match n.tag_name().name() {
+                    "g" | "path" => {}
+                    "use" => {
+                        if !glyphs.contains_key(n.attribute((XLINK, "href"))?.strip_prefix('#')?) {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+                for a in n.attributes() {
+                    match a.name() {
+                        "href" if n.has_tag_name("use") && a.namespace() == Some(XLINK) => {}
+                        "fill" | "stroke" if a.value().starts_with('#') || a.value() == "none" => {}
+                        "d" | "x" | "y" | "transform" | "fill-rule" | "fill-opacity"
+                        | "stroke-width" | "stroke-linecap" | "stroke-linejoin"
+                        | "stroke-miterlimit" | "stroke-opacity" => {}
+                        _ => return None,
+                    }
+                }
+            }
+            parts.push(text.get(group.range())?.to_owned());
+        }
+        let header = text
+            .get(root.range().start..root.first_element_child()?.range().start)?
+            .to_owned();
+        Some(Self {
+            header,
+            parts,
+            glyphs,
+        })
+    }
+
+    fn update(
+        &self,
+        doc: &usvg::roxmltree::Document<'_>,
+        previous: &Scene,
+        opt: &usvg::Options<'_>,
+    ) -> Option<Vec<Arc<usvg::Node>>> {
+        let old = previous.source.as_ref()?;
+        if self.header != old.header
+            || self
+                .glyphs
+                .iter()
+                .any(|(id, value)| old.glyphs.get(id).is_some_and(|v| v != value))
+        {
+            return None;
+        }
+        let prefix = self
+            .parts
+            .iter()
+            .zip(&old.parts)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let suffix = self.parts[prefix..]
+            .iter()
+            .rev()
+            .zip(old.parts[prefix..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let changed = &self.parts[prefix..self.parts.len() - suffix];
+        if changed.len() > 32 {
+            return None;
+        }
+        let mut layers = Vec::with_capacity(self.parts.len());
+        layers.extend_from_slice(&previous.layers[..prefix]);
+        if !changed.is_empty() {
+            let mut subset = self.header.clone();
+            for part in changed {
+                subset.push_str(part);
+            }
+            subset.push_str("<defs>");
+            let mut used = std::collections::BTreeSet::new();
+            for part in doc
+                .root_element()
+                .children()
+                .filter(|n| n.is_element())
+                .skip(prefix)
+                .take(changed.len())
+            {
+                for n in part.descendants().filter(|n| n.has_tag_name("use")) {
+                    let id = n.attribute((XLINK, "href"))?.strip_prefix('#')?;
+                    if used.insert(id) {
+                        subset.push_str(self.glyphs.get(id)?);
+                    }
+                }
+            }
+            subset.push_str("</defs></svg>");
+            let tree = usvg::Tree::from_str(&subset, opt).ok()?;
+            let nodes = tree.root().children();
+            if nodes.len() != changed.len()
+                || tree.size().width() != previous.size.w
+                || tree.size().height() != previous.size.h
+            {
+                return None;
+            }
+            layers.extend(nodes.iter().cloned().map(Arc::new));
+        }
+        layers.extend_from_slice(&previous.layers[old.parts.len() - suffix..]);
+        let mut budget = SCENE_BUDGET;
+        if !layers
+            .iter()
+            .all(|n| reusable(std::slice::from_ref(n.as_ref()), &mut budget, 0))
+        {
+            return None;
+        }
+        Some(layers)
+    }
+}
+
 pub struct Scene {
-    tree: usvg::Tree,
+    layers: Vec<Arc<usvg::Node>>,
+    source: Option<PageSource>,
+    size: PageSize,
     width: u32,
     height: u32,
 }
@@ -251,27 +425,27 @@ fn rows(node: &usvg::Node, scale: f32, height: usize) -> std::ops::Range<usize> 
     top.min(height)..end.min(height)
 }
 
-fn redraw(
-    previous: &Scene,
-    current: &usvg::Tree,
-    scale: f32,
-    pixels: &mut tiny_skia::Pixmap,
-) -> Option<std::ops::Range<usize>> {
-    if previous.width != pixels.width()
-        || previous.height != pixels.height()
-        || previous.tree.size() != current.size()
+fn redraw(previous: &Scene, current: &Scene) -> Option<(Vec<u8>, std::ops::Range<usize>)> {
+    if previous.width != current.width
+        || previous.height != current.height
+        || previous.size != current.size
     {
         return None;
     }
-    let old = previous.tree.root().children();
-    let new = current.root().children();
-    let h = pixels.height() as usize;
-    let prefix = old.iter().zip(new).take_while(|(a, b)| same(a, b)).count();
+    let scale = current.width as f32 / current.size.w;
+    let old = &previous.layers;
+    let new = &current.layers;
+    let h = current.height as usize;
+    let prefix = old
+        .iter()
+        .zip(new)
+        .take_while(|(a, b)| Arc::ptr_eq(a, b) || same(a, b))
+        .count();
     let suffix = old[prefix..]
         .iter()
         .rev()
         .zip(new[prefix..].iter().rev())
-        .take_while(|(a, b)| same(a, b))
+        .take_while(|(a, b)| Arc::ptr_eq(a, b) || same(a, b))
         .count();
     let mut start = h;
     let mut end = 0;
@@ -284,16 +458,29 @@ fn redraw(
         end = end.max(ink.end);
     }
     if end <= start {
-        return Some(0..0);
+        return Some((Vec::new(), 0..0));
     }
     if (end - start) * 4 >= h * 3 {
         return None;
     }
+    let mut pixels = tiny_skia::Pixmap::new(current.width, current.height)?;
+    let stride = current.width as usize * 4;
+    let changed = start * stride..end * stride;
+    pixels.data_mut()[changed.clone()].fill(255);
     let transform = tiny_skia::Transform::from_scale(scale, scale);
     // Render every overlapping layer in its original order and pixel grid.
     // Only the changed rows will be copied to the frame. render_node offsets
     // by the layer origin, so compensate and check for rounding differences.
-    for n in new {
+    for (i, n) in new.iter().enumerate() {
+        // Typst starts a page with a white rectangle. White over our opaque
+        // white background is a no-op even along antialiased edges.
+        if i == 0
+            && let usvg::Node::Path(p) = n.as_ref()
+            && p.stroke().is_none()
+            && matches!(p.fill().map(|f|f.paint()), Some(usvg::Paint::Color(c)) if *c==usvg::Color::white())
+        {
+            continue;
+        }
         let ink = rows(n, scale, h);
         if ink.end <= start || ink.start >= end {
             continue;
@@ -305,18 +492,129 @@ fn redraw(
         }
         resvg::render_node(n, placement, &mut pixels.as_mut())?;
     }
-    Some(start..end)
+    let mut bgra = pixels.take();
+    for rgba in bgra[changed].chunks_exact_mut(4) {
+        rgba.swap(0, 2);
+    }
+    Some((bgra, start..end))
 }
 
 pub struct Bitmap {
     pub scene: Option<Box<Scene>>,
     pub reused: bool,
+    pub patched: bool,
     pub size: PageSize,
     pub width: u32,
     pub height: u32,
-    pub bgra: Vec<u8>,
+    bgra: Vec<u8>,
+    changed: std::ops::Range<usize>,
 }
-pub fn rasterize(encoded: &str, width: u32, previous: Option<(&Scene, &[u8])>) -> Result<Bitmap> {
+// GPUI uploads a RenderImage the first time it is painted. Keep the same
+// image for every unchanged strip. Cut only across white gutters so that
+// device-pixel rounding cannot cut through a line of type or an illustration.
+#[derive(Clone)]
+pub struct Strip<T> {
+    pub rows: std::ops::Range<usize>,
+    pub image: T,
+}
+
+impl Bitmap {
+    pub fn strips<T: Clone>(
+        &mut self,
+        old: &[Strip<T>],
+        bytes: impl Fn(&T) -> Option<&[u8]>,
+        mut make: impl FnMut(u32, u32, Vec<u8>) -> Result<T>,
+    ) -> Result<Vec<Strip<T>>> {
+        let stride = self.width as usize * 4;
+        let h = self.height as usize;
+        let changed = self.changed.clone();
+        if self.reused && changed.is_empty() && !old.is_empty() {
+            return Ok(old.to_vec());
+        }
+        let mut cuts = Vec::new();
+        if self.reused {
+            let mut next = 0;
+            let mut redivide = false;
+            for strip in old {
+                let r = &strip.rows;
+                ensure!(
+                    r.start == next && r.start < r.end && r.end <= h,
+                    "Stale preview strips"
+                );
+                if r.end < h {
+                    let gutter =
+                        r.end.saturating_sub(2).max(changed.start)..(r.end + 2).min(changed.end);
+                    if !gutter.is_empty()
+                        && !white(&self.bgra[gutter.start * stride..gutter.end * stride])
+                    {
+                        redivide = true;
+                    }
+                }
+                next = r.end;
+            }
+            ensure!(next == h, "Missing preview strip");
+            if !redivide {
+                cuts.extend(old.iter().map(|strip| strip.rows.end));
+            }
+            for strip in old {
+                let r = &strip.rows;
+                if !redivide && (r.end <= changed.start || r.start >= changed.end) {
+                    continue;
+                }
+                let prior = bytes(&strip.image).context("Missing page pixels")?;
+                ensure!(prior.len() == r.len() * stride, "Wrong preview resolution");
+                let dest = &mut self.bgra[r.start * stride..r.end * stride];
+                let start = changed.start.clamp(r.start, r.end) - r.start;
+                let end = changed.end.clamp(r.start, r.end) - r.start;
+                dest[..start * stride].copy_from_slice(&prior[..start * stride]);
+                dest[end * stride..].copy_from_slice(&prior[end * stride..]);
+            }
+        }
+
+        let reuse = self.reused && !cuts.is_empty();
+        if !reuse {
+            // A full-page image or colored background may have no safe cuts.
+            // Use a single image in that case, and for non-cacheable pages.
+            if self.scene.is_some() {
+                let mut y = 192;
+                while y + 96 < h {
+                    if white(&self.bgra[(y - 2) * stride..(y + 2) * stride]) {
+                        cuts.push(y);
+                        y += 192;
+                    } else {
+                        y += 4;
+                    }
+                }
+            }
+            cuts.push(h);
+        }
+        let mut top = 0;
+        let mut result = Vec::with_capacity(cuts.len());
+        for (i, end) in cuts.into_iter().enumerate() {
+            let rows = top..end;
+            let image = if reuse && (end <= changed.start || top >= changed.end) {
+                old[i].image.clone()
+            } else {
+                let buf = if top == 0 && end == h {
+                    std::mem::take(&mut self.bgra)
+                } else {
+                    self.bgra[top * stride..end * stride].to_vec()
+                };
+                make(self.width, rows.len() as u32, buf)?
+            };
+            result.push(Strip { rows, image });
+            top = end;
+        }
+        Ok(result)
+    }
+}
+
+fn white(bytes: &[u8]) -> bool {
+    bytes.chunks_exact(16).all(|block| block == [255; 16])
+        && bytes.chunks_exact(16).remainder().iter().all(|b| *b == 255)
+}
+
+pub fn rasterize(encoded: &str, width: u32, previous: Option<&Scene>) -> Result<Bitmap> {
     ensure!(
         encoded.len() <= 48 * 1024 * 1024,
         "SVG exceeds preview limit"
@@ -329,7 +627,54 @@ pub fn rasterize(encoded: &str, width: u32, previous: Option<(&Scene, &[u8])>) -
     };
     // Only embedded image data is allowed. Never resolve a path in a document.
     opt.image_href_resolver.resolve_string = Box::new(|_, _| None);
-    let tree = usvg::Tree::from_data(&svg, &opt)?;
+    // A normal edit needs only a structural XML pass and a small SVG made
+    // from the changed groups. Keep the full renderer as the reference for
+    // anything we cannot prove independent, including missing glyphs.
+    let xml = if svg.len() <= MAX_SVG {
+        std::str::from_utf8(&svg).ok().and_then(|s| {
+            usvg::roxmltree::Document::parse_with_options(
+                s,
+                usvg::roxmltree::ParsingOptions {
+                    nodes_limit: 8192,
+                    ..Default::default()
+                },
+            )
+            .ok()
+        })
+    } else {
+        None
+    };
+    let mut source = xml.as_ref().and_then(PageSource::read);
+    if let (Some(doc), Some(index), Some(prev)) = (&xml, &source, previous)
+        && width == prev.width
+        && let Some(layers) = index.update(doc, prev, &opt)
+    {
+        let mut current = Box::new(Scene {
+            layers,
+            source: None,
+            size: prev.size,
+            width,
+            height: prev.height,
+        });
+        if let Some((bgra, changed)) = redraw(prev, &current) {
+            current.source = source.take();
+            return Ok(Bitmap {
+                size: current.size,
+                width,
+                height: current.height,
+                scene: Some(current),
+                reused: true,
+                changed,
+                patched: true,
+                bgra,
+            });
+        }
+    }
+    let tree = if let Some(doc) = xml.as_ref() {
+        usvg::Tree::from_xmltree(doc, &opt)?
+    } else {
+        usvg::Tree::from_data(&svg, &opt)?
+    };
     let size = PageSize {
         w: tree.size().width(),
         h: tree.size().height(),
@@ -346,45 +691,50 @@ pub fn rasterize(encoded: &str, width: u32, previous: Option<(&Scene, &[u8])>) -
         .floor()
         .max(1.) as u32;
     let h = (w as f32 * ratio).ceil() as u32;
-    let mut pixels = tiny_skia::Pixmap::new(w, h).context("Invalid preview dimensions")?;
-    let scale = w as f32 / size.w;
-    let can_cache =
-        svg.len() <= 512 * 1024 && reusable(tree.root().children(), &mut (2 * 1024 * 1024), 0);
-    let mut reused = false;
-    let mut changed = 0..pixels.data().len();
-    if can_cache
-        && let Some((scene, prior)) = previous.filter(|(_, p)| p.len() == pixels.data().len())
+    let nodes = tree.root().children();
+    let mut budget = SCENE_BUDGET;
+    let scene = if svg.len() <= MAX_SVG && reusable(nodes, &mut budget, 0) {
+        Some(Box::new(Scene {
+            source: source.filter(|x| x.parts.len() == nodes.len()),
+            layers: nodes.iter().cloned().map(Arc::new).collect(),
+            size,
+            width: w,
+            height: h,
+        }))
+    } else {
+        None
+    };
+    if let (Some(current), Some(prev)) = (&scene, previous)
+        && let Some((bgra, changed)) = redraw(prev, current)
     {
-        pixels.data_mut().fill(255);
-        if let Some(band) = redraw(scene, &tree, scale, &mut pixels) {
-            let stride = w as usize * 4;
-            changed = band.start * stride..band.end * stride;
-            pixels.data_mut()[..changed.start].copy_from_slice(&prior[..changed.start]);
-            pixels.data_mut()[changed.end..].copy_from_slice(&prior[changed.end..]);
-            reused = true;
-        }
+        return Ok(Bitmap {
+            scene,
+            reused: true,
+            changed,
+            patched: false,
+            size,
+            width: w,
+            height: h,
+            bgra,
+        });
     }
-    if !reused {
-        pixels.data_mut().fill(255);
-        resvg::render(
-            &tree,
-            tiny_skia::Transform::from_scale(scale, scale),
-            &mut pixels.as_mut(),
-        );
-    }
+    let mut pixels = tiny_skia::Pixmap::new(w, h).context("Invalid preview dimensions")?;
+    pixels.data_mut().fill(255);
+    let scale = w as f32 / size.w;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixels.as_mut(),
+    );
     let mut bgra = pixels.take();
-    for rgba in bgra[changed].chunks_exact_mut(4) {
+    for rgba in bgra.chunks_exact_mut(4) {
         rgba.swap(0, 2);
     }
     Ok(Bitmap {
-        scene: can_cache.then(|| {
-            Box::new(Scene {
-                tree,
-                width: w,
-                height: h,
-            })
-        }),
-        reused,
+        scene,
+        reused: false,
+        changed: 0..h as usize,
+        patched: false,
         size,
         width: w,
         height: h,
@@ -395,6 +745,21 @@ pub fn rasterize(encoded: &str, width: u32, previous: Option<(&Scene, &[u8])>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Reassemble the same strips as GPUI for pixel-level assertions.
+    fn rasterize(encoded: &str, width: u32, previous: Option<(&Scene, &[u8])>) -> Result<Bitmap> {
+        let mut b = super::rasterize(encoded, width, previous.map(|p| p.0))?;
+        let old: Vec<_> = previous
+            .into_iter()
+            .map(|(s, buf)| Strip {
+                rows: 0..s.height as usize,
+                image: buf.to_vec(),
+            })
+            .collect();
+        let strips = b.strips(&old, |v| Some(v.as_slice()), |_, _, data| Ok(data))?;
+        b.bgra = strips.into_iter().flat_map(|s| s.image).collect();
+        Ok(b)
+    }
 
     fn sample() -> Layout {
         let mut l = Layout::new();
@@ -478,16 +843,58 @@ mod tests {
             result.reused,
             expect_reuse,
             "width={width}, nodes={:?}, old={}, new={}",
-            previous
-                .scene
-                .as_deref()
-                .map(|s| s.tree.root().children().len()),
+            previous.scene.as_deref().map(|s| s.layers.len()),
             before.len(),
             after.len()
         );
         assert_eq!(result.bgra.len(), full.bgra.len());
         let different = result.bgra.iter().zip(&full.bgra).position(|(x, y)| x != y);
         assert_eq!(different, None, "first mismatched byte at width {width}");
+    }
+
+    #[test]
+    fn strips_survive_edits_and_move_out_of_the_way_of_new_ink() {
+        let mut old: Vec<Strip<Arc<Vec<u8>>>> = Vec::new();
+        let mut prior = None;
+        for (i, y) in [25, 22, 61, 61, 28].into_iter().enumerate() {
+            let page = svg(&format!(
+                r##"<path fill="#ffffff" d="M0 0h120v240H0Z"/>
+                <path fill="blue" d="M9 198h50v15H9Z"/>
+                <path fill="red" d="M9 {y}h50v10H9Z"/><defs/>"##
+            ));
+            let mut b = super::rasterize(&page, 360, prior.as_deref()).unwrap();
+            let pieces = b
+                .strips(
+                    &old,
+                    |v| Some(v.as_slice()),
+                    |_, _, data| Ok(Arc::new(data)),
+                )
+                .unwrap();
+            let full = super::rasterize(&page, 360, None).unwrap();
+            assert!(
+                pieces
+                    .iter()
+                    .flat_map(|p| p.image.iter())
+                    .eq(full.bgra.iter())
+            );
+            match i {
+                0 => assert_eq!(pieces[0].rows.end, 192),
+                1 => {
+                    assert!(!Arc::ptr_eq(&pieces[0].image, &old[0].image));
+                    assert!(Arc::ptr_eq(&pieces[1].image, &old[1].image));
+                }
+                2 => assert!(pieces[0].rows.end > 213),
+                3 => assert!(
+                    pieces
+                        .iter()
+                        .zip(&old)
+                        .all(|(a, b)| Arc::ptr_eq(&a.image, &b.image))
+                ),
+                _ => {}
+            }
+            prior = b.scene;
+            old = pieces;
+        }
     }
 
     #[test]
@@ -525,6 +932,68 @@ mod tests {
         let text = svg(r#"<path d="M7 86h75v14H7Z" fill="red"/>"#);
         compare(&text, &empty, 411, true);
         compare(&empty, &text, 411, true);
+    }
+
+    fn check_patch(before: &str, after: &str, should_patch: bool) {
+        let old = rasterize(before, 357, None).unwrap();
+        let prior = old.scene.as_deref().map(|s| (s, old.bgra.as_slice()));
+        let b = rasterize(after, 357, prior).unwrap();
+        let reference = rasterize(after, 357, None).unwrap();
+        assert_eq!(b.patched, should_patch);
+        assert!(b.bgra == reference.bgra);
+    }
+
+    #[test]
+    fn changes_in_glyph_definitions_and_overlapping_ink() {
+        let glyph = |id: &str, d: &str| {
+            format!(r#"<symbol id="{id}" overflow="visible"><path d="{d}"/></symbol>"#)
+        };
+        let a = glyph("g123", "M0 0h6v9H0Z");
+        let b = glyph("g456", "M0 0L10 0L4 9Z");
+        let line = |id: &str, x: usize| {
+            format!(
+                r##"<g transform="translate({x} 77.113)"><g transform="scale(1 -1)"><use xlink:href="#{id}" x="1" y="0" fill="#ce064a" fill-rule="nonzero"/></g></g>"##
+            )
+        };
+        let page = |line: &str, defs: &str| {
+            svg(&format!(
+                r##"<path fill="#ffffff" d="M0 0h120v240H0Z"/><g transform="translate(4 17)"><use xlink:href="#g123" fill="#00f"/></g>{line}<path stroke="#022" stroke-width="2" d="M7 75L110 73"/><path fill="#cfa" d="M5 191h90v13H5Z"/><defs>{defs}</defs>"##
+            ))
+        };
+        let one = page(&line("g123", 12), &a);
+        let two = page(&line("g456", 23), &format!("{b}{a}"));
+        let none = page("", &a);
+        check_patch(&one, &two, true);
+        check_patch(&two, &one, true);
+        check_patch(&one, &none, true);
+        check_patch(&none, &two, true);
+        check_patch(
+            &one,
+            &page(&line("g123", 12), &glyph("g123", "M1 1h3v4H1Z")),
+            false,
+        );
+        check_patch(&one, &page(&line("g456", 13), &a), false);
+        check_patch(&one, &page(&line("g123", 17), &format!("{a}{a}")), false);
+    }
+
+    #[test]
+    fn unsafe_to_splice_or_out_of_budget_uses_normal_rendering() {
+        let page = |body: &str| {
+            svg(&format!(
+                r##"<path fill="#ffffff" d="M0 0h120v240H0Z"/>{body}<defs/>"##
+            ))
+        };
+        let first = page(r#"<path fill="blue" d="M1 31h8v9H1Z"/>"#);
+        for body in [
+            r#"<style>path{fill:red}</style><path d="M1 31h8v9H1Z"/>"#,
+            r#"<g opacity=".2"><path fill="red" d="M1 31h8v9H1Z"/></g>"#,
+            r#"<path fill="red" id="outside" d="M1 31h8v9H1Z"/>"#,
+            r#"<path fill="red" d="M1 1h118v238H1Z"/>"#,
+        ] {
+            check_patch(&first, &page(body), false);
+        }
+        let wide = page(&r#"<path fill="red" d="M1 31h8v9H1Z"/>"#.repeat(33));
+        check_patch(&first, &wide, false);
     }
 
     #[test]

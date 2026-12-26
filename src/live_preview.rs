@@ -11,8 +11,22 @@ struct Page {
     resolution: u32,
     hash: u64,
     scene: Option<Box<pages::Scene>>,
-    image: Arc<RenderImage>,
+    image: Vec<pages::Strip<Arc<RenderImage>>>,
     painted: Cell<bool>,
+}
+
+impl Page {
+    fn release(&self, next: Option<&Page>, cx: &mut App) {
+        for strip in &self.image {
+            if next.is_none_or(|p| {
+                !p.image
+                    .iter()
+                    .any(|new| Arc::ptr_eq(&strip.image, &new.image))
+            }) {
+                cx.drop_image(strip.image.clone(), None);
+            }
+        }
+    }
 }
 
 pub(super) struct Live {
@@ -106,7 +120,7 @@ impl Live {
         });
         cx.on_release(|v, cx| {
             for (_, p) in std::mem::take(&mut v.pages) {
-                cx.drop_image(p.image, None);
+                p.release(None, cx);
             }
         })
         .detach();
@@ -159,13 +173,16 @@ impl Live {
             && self.layout.width > 0.
             && index < self.layout.total
         {
+            let old = (self.layout.x, self.layout.y);
             self.layout.jump(index, x, y);
             if self.pages.contains_key(&index) {
                 self.pending = None;
             }
             log::debug!("Live jump page {}", index + 1);
-            self.refresh(cx);
-            cx.notify();
+            if old != (self.layout.x, self.layout.y) {
+                self.refresh(cx);
+                cx.notify();
+            }
         }
     }
     fn resolution(&self) -> u32 {
@@ -241,19 +258,23 @@ impl Live {
                         if previous.as_ref().is_some_and(|p| p.0 == hash) {
                             return Ok((total, hash, None, previous.and_then(|p| p.1)));
                         }
-                        let prior = previous.as_ref().and_then(|(_, scene, image)| {
-                            Some((scene.as_deref()?, image.as_bytes(0)?))
-                        });
+                        let prior = previous.as_ref().and_then(|(_, scene, _)| scene.as_deref());
                         let raster_start = Instant::now();
-                        let bitmap = pages::rasterize(&data, width, prior)?;
+                        let mut bitmap = pages::rasterize(&data, width, prior)?;
+                        let old = previous.as_ref().map_or(&[][..], |(_, _, strips)| strips.as_slice());
+                        let mut fresh = 0usize;
+                        let image = bitmap.strips(old, |img| img.as_bytes(0), |w, h, data| {
+                            fresh += data.len();
+                            let buf = image::RgbaImage::from_raw(w, h, data).context("Invalid bitmap")?;
+                            Ok(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
+                        })?;
                         log::trace!(
-                            "Live raster page={} partial={} export={:.1}ms draw={:.1}ms",
+                            "Live raster page={} partial={} export={:.1}ms draw={:.1}ms patched={} strips={} new_bytes={}",
                             index + 1, bitmap.reused,
                             raster_start.duration_since(start).as_secs_f64() * 1000.,
-                            raster_start.elapsed().as_secs_f64() * 1000.
+                            raster_start.elapsed().as_secs_f64() * 1000.,
+                            bitmap.patched, image.len(), fresh
                         );
-                        let buf = image::RgbaImage::from_raw(bitmap.width, bitmap.height, bitmap.bgra).context("Invalid bitmap")?;
-                        let image = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
                         Ok((total, hash, Some((bitmap.size, image)), bitmap.scene))
                     })
                     .await;
@@ -305,7 +326,7 @@ impl Live {
                                     painted: Cell::new(false),
                                 },
                             ) {
-                                cx.drop_image(old.image, None);
+                                old.release(v.pages.get(&index),cx);
                             }
                             log::trace!("Live rendered page {}/{} width={} rev={} in {:.1}ms", index + 1, total, width, revision, start.elapsed().as_secs_f64() * 1000.);
                             cx.notify();
@@ -350,16 +371,20 @@ impl Live {
                 if index < first || index > end.min(first + 1) {
                     p.scene = None;
                 }
-                retained += p.image.as_bytes(0).map_or(0, <[u8]>::len);
+                retained += p
+                    .image
+                    .iter()
+                    .map(|strip| strip.image.as_bytes(0).map_or(0, <[u8]>::len))
+                    .sum::<usize>();
             } else {
-                cx.drop_image(p.image.clone(), None);
+                p.release(None, cx);
             }
             keep
         });
         if retained > MAX_CACHE {
             self.pages.retain(|&index, p| {
                 if index < first || index > end {
-                    cx.drop_image(p.image.clone(), None);
+                    p.release(None, cx);
                     false
                 } else {
                     true
@@ -491,11 +516,25 @@ impl Live {
             let origin = b.origin + point(px(l.left()), px(rect.top));
             let area = Bounds::new(origin, size(px(l.width()), px(rect.height)));
             if let Some(p) = self.pages.get(&rect.index) {
-                if win
-                    .paint_image(b, area, Default::default(), p.image.clone(), 0, false)
-                    .log_err()
-                    .is_some()
-                {
+                let Some(last) = p.image.last() else { continue };
+                let to_y =
+                    |row: usize| origin.y + px(rect.height * (row as f32 / last.rows.end as f32));
+                let mut ok = true;
+                for strip in &p.image {
+                    let y = to_y(strip.rows.start);
+                    let bounds = Bounds::new(
+                        point(origin.x, y),
+                        size(area.size.width, to_y(strip.rows.end) - y),
+                    );
+                    if win
+                        .paint_image(b, bounds, Default::default(), strip.image.clone(), 0, false)
+                        .log_err()
+                        .is_none()
+                    {
+                        ok = false;
+                    }
+                }
+                if ok {
                     self.ready.store(true, Ordering::Release);
                     if !p.painted.replace(true) {
                         log::trace!(
