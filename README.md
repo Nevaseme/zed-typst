@@ -13,7 +13,9 @@ Setup downloads and installs the editor and Tinymist. You don't need to install 
 - **Install as a separate editor** keeps your current Zed intact. Open **Zed Typst** from Start. Choose this option if you want to try it or use both editors.
 - **Replace existing Zed** backs up your installed editor and puts Zed Typst in its place. Close Zed first. If needed, use **Select Zed.exe** to locate the original editor. Check the path before confirming. Open **Zed** as usual.
 
-Click **Install**. Both options keep Zed Typst settings and extensions separate from those of the original editor. After installation you can delete Setup. Keep **Zed Typst Manager** for updates and recovery.
+Neither option automatically imports your settings, key bindings or extensions. Even if you choose **Replace existing Zed**, your original setup stays intact and is available again when you restore Zed.
+
+Click **Install**. After installation you can delete Setup. Keep **Zed Typst Manager** for updates and recovery.
 
 To replace Zed later, open **More → Install in existing Zed…** in Manager and select the original `Zed.exe`. You need write access to that folder.
 
@@ -27,7 +29,15 @@ In Typst, drag over text on a page and press **Ctrl+C** to copy it. Use **Ctrl+c
 
 In **Live**, choose **Find** or press **Ctrl+F** while the preview has focus to search the whole document, including unsaved edits. Use **Enter** for the next match, **Shift+Enter** for the previous one, and **Esc** to close.
 
-For Markdown math, use `$E=mc^2$` in a paragraph, or put `$$` on separate lines above and below a formula.
+### Math in Markdown
+
+Write formulas in **LaTeX notation**. Use single dollar signs for inline math, as in `$E=mc^2$`. For a display equation, put `$$` on separate lines above and below the formula.
+
+```markdown
+$$
+\frac{1}{\sqrt{2}}
+$$
+```
 
 ### Work with the saved document
 
