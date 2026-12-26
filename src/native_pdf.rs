@@ -736,52 +736,30 @@ impl Live {
                     let value = field.read(cx).text(cx);
                     if value != edit.old && !value.trim().is_empty() {
                         let (old, new) = pdf_source::diff_lines(&edit.old, &value);
-                        // Reserve room for the separator and padding. Full-width
-                        // characters need more space than Latin text.
-                        let em = old
-                            .chars()
-                            .chain(new.chars())
-                            .map(|c| if c.is_ascii() { 0.6 } else { 1.0 })
-                            .sum::<f32>()
-                            + 5.5;
-                        let inline = px(self.layout.width) >= win.rem_size() * em;
-                        let (group, direction) = if inline {
-                            (h_flex().gap_2(), IconName::ArrowRight)
-                        } else {
-                            (v_flex().items_center().gap_0p5(), IconName::ArrowDown)
-                        };
-                        // A passive separator, distinct from the zoom buttons.
-                        let arrow = h_flex()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .size(rems(1.125))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(cx.theme().colors().text_muted)
-                            .child(
-                                Icon::new(direction)
-                                    .size(IconSize::Small)
-                                    .color(Color::Muted),
+                        let status = cx.theme().status();
+                        let mut diff = v_flex().w_full().px_2().py_1().text_sm();
+                        for (sign, text, color, background) in [
+                            ("−", old, status.deleted, status.deleted_background),
+                            ("+", new, status.created, status.created_background),
+                        ] {
+                            diff = diff.child(
+                                h_flex()
+                                    .w_full()
+                                    .items_start()
+                                    .bg(background)
+                                    .pr_1()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .w(rems(1.5))
+                                            .text_center()
+                                            .text_color(color)
+                                            .child(sign),
+                                    )
+                                    .child(div().flex_1().min_w_0().child(text)),
                             );
-                        let excerpt = |text: String, color: gpui::Hsla| {
-                            div()
-                                .min_w_0()
-                                .px_1()
-                                .rounded_sm()
-                                .bg(color)
-                                .when(!inline, |d| d.w_full())
-                                .child(text)
-                        };
-                        wrap = wrap.child(
-                            group
-                                .w_full()
-                                .px_2()
-                                .py_1()
-                                .text_sm()
-                                .child(excerpt(old, cx.theme().status().deleted_background))
-                                .child(arrow)
-                                .child(excerpt(new, cx.theme().status().created_background)),
-                        );
+                        }
+                        wrap = wrap.child(diff);
                     }
                 }
                 row = row.child(
