@@ -297,7 +297,9 @@ impl Live {
                             raster_start.elapsed().as_secs_f64() * 1000.,
                             bitmap.patched, image.len(), fresh
                         );
-                        Ok((total, hash, Some((bitmap.size, image)), bitmap.scene))
+                        // Different SVG can still produce identical pixels.
+                        let frame = (fresh != 0).then_some((bitmap.size, image));
+                        Ok((total, hash, frame, bitmap.scene))
                     })
                     .await;
                 let (total, hash, image, scene) = match result {
@@ -354,6 +356,7 @@ impl Live {
                             v.request_paint(cx);
                         } else if let Some(page) = v.pages.get_mut(&index) {
                             page.revision = revision;
+                            page.hash = hash;
                             page.scene = scene;
                         }
                         if count_changed {

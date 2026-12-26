@@ -425,6 +425,41 @@ fn rows(node: &usvg::Node, scale: f32, height: usize) -> std::ops::Range<usize> 
     top.min(height)..end.min(height)
 }
 
+// The scan converter tests control points against the canvas when choosing
+// its clipping algorithm. Its output can change even if the visible ink fits.
+// Keep the full canvas for strokes, rotation, skew and unusual transforms.
+fn canvas_rows(node: &usvg::Node, scale: f32, height: usize) -> usize {
+    match node {
+        usvg::Node::Group(group) => group
+            .children()
+            .iter()
+            .map(|child| canvas_rows(child, scale, height))
+            .max()
+            .unwrap_or(0),
+        usvg::Node::Path(path) if path.stroke().is_none() => {
+            let t = path.abs_transform();
+            if t.kx != 0. || t.ky != 0. {
+                return height;
+            }
+            let bounds = path.data().bounds();
+            let y = if t.sy < 0. {
+                bounds.top()
+            } else {
+                bounds.bottom()
+            };
+            let scaled = y * t.sy * scale;
+            let offset = t.ty * scale;
+            if !(scaled.abs() < 1e6 && offset.abs() < 1e6) {
+                return height;
+            }
+            ((scaled + offset).ceil() as usize)
+                .saturating_add(4)
+                .min(height)
+        }
+        _ => height,
+    }
+}
+
 fn redraw(previous: &Scene, current: &Scene) -> Option<(Vec<u8>, std::ops::Range<usize>)> {
     if previous.width != current.width
         || previous.height != current.height
@@ -463,10 +498,10 @@ fn redraw(previous: &Scene, current: &Scene) -> Option<(Vec<u8>, std::ops::Range
     if (end - start) * 4 >= h * 3 {
         return None;
     }
-    let mut pixels = tiny_skia::Pixmap::new(current.width, current.height)?;
-    let stride = current.width as usize * 4;
-    let changed = start * stride..end * stride;
-    pixels.data_mut()[changed.clone()].fill(255);
+    // Preserve the original coordinate origin and all overlapping ink. Rows
+    // below these layers cannot contribute to this update.
+    let mut canvas_end = end;
+    let mut layers = Vec::new();
     let transform = tiny_skia::Transform::from_scale(scale, scale);
     // Render every overlapping layer in its original order and pixel grid.
     // Only the changed rows will be copied to the frame. render_node offsets
@@ -490,7 +525,17 @@ fn redraw(previous: &Scene, current: &Scene) -> Option<(Vec<u8>, std::ops::Range
         if placement.pre_translate(-b.x(), -b.y()) != transform {
             return None;
         }
-        resvg::render_node(n, placement, &mut pixels.as_mut())?;
+        if canvas_end < h {
+            canvas_end = canvas_end.max(ink.end).max(canvas_rows(n, scale, h));
+        }
+        layers.push((n, placement));
+    }
+    let mut pixels = tiny_skia::Pixmap::new(current.width, canvas_end as u32)?;
+    let stride = current.width as usize * 4;
+    let changed = start * stride..end * stride;
+    pixels.data_mut()[changed.clone()].fill(255);
+    for (node, placement) in layers {
+        resvg::render_node(node, placement, &mut pixels.as_mut())?;
     }
     let mut bgra = pixels.take();
     for rgba in bgra[changed].chunks_exact_mut(4) {
@@ -554,13 +599,38 @@ impl Bitmap {
             }
             ensure!(next == h, "Missing preview strip");
             if !redivide {
-                cuts.extend(old.iter().map(|strip| strip.rows.end));
+                // Copy unchanged rows directly into their final strip. Leave the
+                // short render buffer alone, even for a one-strip page.
+                let mut result = old.to_vec();
+                for strip in &mut result {
+                    let r = &strip.rows;
+                    let start = r.start.max(changed.start);
+                    let end = r.end.min(changed.end);
+                    if start >= end {
+                        continue;
+                    }
+                    let prior = bytes(&strip.image).context("Missing page pixels")?;
+                    ensure!(prior.len() == r.len() * stride, "Wrong preview resolution");
+                    let patch = &self.bgra[start * stride..end * stride];
+                    let offset = (start - r.start) * stride;
+                    let tail = offset + patch.len();
+                    if &prior[offset..tail] == patch {
+                        continue;
+                    }
+                    let mut data = Vec::with_capacity(prior.len());
+                    data.extend_from_slice(&prior[..offset]);
+                    data.extend_from_slice(patch);
+                    data.extend_from_slice(&prior[tail..]);
+                    strip.image = make(self.width, r.len() as u32, data)?;
+                }
+                return Ok(result);
             }
+
+            // Ink now crosses a cut. Recover the rest of the page before
+            // finding new safe gutters.
+            self.bgra.resize(h * stride, 0);
             for strip in old {
                 let r = &strip.rows;
-                if !redivide && (r.end <= changed.start || r.start >= changed.end) {
-                    continue;
-                }
                 let prior = bytes(&strip.image).context("Missing page pixels")?;
                 ensure!(prior.len() == r.len() * stride, "Wrong preview resolution");
                 let dest = &mut self.bgra[r.start * stride..r.end * stride];
@@ -571,37 +641,37 @@ impl Bitmap {
             }
         }
 
-        let reuse = self.reused && !cuts.is_empty();
-        if !reuse {
-            // A full-page image or colored background may have no safe cuts.
-            // Use a single image in that case, and for non-cacheable pages.
-            if self.scene.is_some() {
-                let mut y = 192;
-                while y + 96 < h {
-                    if white(&self.bgra[(y - 2) * stride..(y + 2) * stride]) {
-                        cuts.push(y);
-                        y += 192;
-                    } else {
-                        y += 4;
-                    }
-                }
+        if self.scene.is_some() {
+            // Keep the normal strip height when the next gap is close. For
+            // tall figures, look above the figure before scanning past it.
+            let gutter = |y: usize| white(&self.bgra[(y - 2) * stride..(y + 2) * stride]);
+            let mut top = 0;
+            while top + 192 + 96 < h {
+                let target = top + 192;
+                let nearby = (target + 36).min(h - 96);
+                let Some(end) = (target..nearby)
+                    .step_by(4)
+                    .chain((top + 96..=target - 4).rev().step_by(4))
+                    .chain((nearby..h - 96).step_by(4))
+                    .find(|&y| gutter(y))
+                else {
+                    break;
+                };
+                cuts.push(end);
+                top = end;
             }
-            cuts.push(h);
         }
+        cuts.push(h);
         let mut top = 0;
         let mut result = Vec::with_capacity(cuts.len());
-        for (i, end) in cuts.into_iter().enumerate() {
+        for end in cuts {
             let rows = top..end;
-            let image = if reuse && (end <= changed.start || top >= changed.end) {
-                old[i].image.clone()
+            let buf = if top == 0 && end == h {
+                std::mem::take(&mut self.bgra)
             } else {
-                let buf = if top == 0 && end == h {
-                    std::mem::take(&mut self.bgra)
-                } else {
-                    self.bgra[top * stride..end * stride].to_vec()
-                };
-                make(self.width, rows.len() as u32, buf)?
+                self.bgra[top * stride..end * stride].to_vec()
             };
+            let image = make(self.width, rows.len() as u32, buf)?;
             result.push(Strip { rows, image });
             top = end;
         }
@@ -883,7 +953,7 @@ mod tests {
                     assert!(!Arc::ptr_eq(&pieces[0].image, &old[0].image));
                     assert!(Arc::ptr_eq(&pieces[1].image, &old[1].image));
                 }
-                2 => assert!(pieces[0].rows.end > 213),
+                2 => assert_eq!(pieces[0].rows.end, 216),
                 3 => assert!(
                     pieces
                         .iter()
@@ -895,6 +965,113 @@ mod tests {
             prior = b.scene;
             old = pieces;
         }
+    }
+
+    #[test]
+    fn strip_above_a_figure_does_not_copy_the_figure() {
+        let page = |x: usize| {
+            svg(&format!(
+                r##"
+            <path d="M{x} 36h18v7H{x}Z" fill="#005ca2"/>
+            <path d="M4 54h110v88H4Z" fill="#881144"/>
+            <defs/>"##
+            ))
+        };
+        let mut old = super::rasterize(&page(1), 360, None).unwrap();
+        let strips = old
+            .strips(
+                &[],
+                |v: &Arc<Vec<u8>>| Some(v.as_slice()),
+                |_, _, pixels| Ok(Arc::new(pixels)),
+            )
+            .unwrap();
+        assert!(strips[0].rows.end <= 162);
+        let mut new = super::rasterize(&page(12), 360, old.scene.as_deref()).unwrap();
+        assert!(new.patched);
+        assert!(new.bgra.len() < 360 * 4 * 162);
+        let mut bytes = 0;
+        let output = new
+            .strips(
+                &strips,
+                |v| Some(v.as_slice()),
+                |_, _, pixels| {
+                    bytes += pixels.len();
+                    Ok(Arc::new(pixels))
+                },
+            )
+            .unwrap();
+        assert!(bytes > 0 && bytes <= 360 * 4 * 162);
+        assert!(Arc::ptr_eq(&output[1].image, &strips[1].image));
+        let full = super::rasterize(&page(12), 360, None).unwrap();
+        assert!(
+            output
+                .iter()
+                .flat_map(|s| s.image.iter())
+                .eq(full.bgra.iter())
+        );
+    }
+
+    #[test]
+    fn invisible_edits_keep_the_image() {
+        let page = |x| {
+            svg(&format!(
+                r##"
+            <path d="M{x} 10h10v10H{x}Z" fill="#123456"/>
+            <path d="M0 0h60v80H0Z" fill="#778899"/>
+            <defs/>"##
+            ))
+        };
+        let mut a = super::rasterize(&page(5), 320, None).unwrap();
+        let strips = a
+            .strips(&[], |v: &Vec<u8>| Some(v.as_slice()), |_, _, data| Ok(data))
+            .unwrap();
+        let mut b = super::rasterize(&page(7), 320, a.scene.as_deref()).unwrap();
+        assert!(b.reused && !b.changed.is_empty());
+        let output = b
+            .strips(
+                &strips,
+                |v| Some(v.as_slice()),
+                |_, _, _| panic!("unexpected upload"),
+            )
+            .unwrap();
+        let full = super::rasterize(&page(7), 320, None).unwrap();
+        assert!(
+            output
+                .iter()
+                .flat_map(|s| s.image.iter())
+                .eq(full.bgra.iter())
+        );
+    }
+
+    #[test]
+    fn control_points_beyond_the_ink_do_not_change_curve_clipping() {
+        let shape = |x, y, angle| {
+            STANDARD.encode(format!(
+                r##"
+            <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+                 width="120pt" height="180pt" viewBox="0 0 120 180">
+            <g transform="translate({x}.237 {y}.7) rotate({angle})">
+              <use xlink:href="#a" fill="#84005e"/>
+            </g>
+            <defs><symbol id="a" overflow="visible">
+              <path d="M-4 -2c6 41 17 29 30 0L11 13Z"/>
+            </symbol></defs></svg>"##
+            ))
+        };
+        for w in [81, 233, 490] {
+            compare(&shape(16, 134, 283), &shape(33, 157, 300), w, true);
+        }
+        let curve = |x| {
+            svg(&format!(
+                r##"
+            <path d="M{x} 10c6 100 17 29 30 0L11 13Z" fill="#221100"/>
+            <defs/>"##
+            ))
+        };
+        compare(&curve(11), &curve(24), 360, true);
+        let a = super::rasterize(&curve(11), 360, None).unwrap();
+        let b = super::rasterize(&curve(24), 360, a.scene.as_deref()).unwrap();
+        assert!(b.bgra.len() >= 360 * 4 * 330);
     }
 
     #[test]
