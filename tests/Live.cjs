@@ -192,6 +192,38 @@ async function run() {
     const other = positions.at(-1);
     assert.equal(decodeURIComponent(other.uri).toLowerCase(),decodeURIComponent(pathToFileURL(main).href).toLowerCase());
     assert.equal(other.selection.start.line,4);
+    // Simulate an author typing in an included chapter at the end of a
+    // paper. A stale SVG or stale jump into the old layout is a regression.
+    const longMain = '#set page(paper:"a4")\n#for i in range(39) { [Page #i]; pagebreak() }\n#include "章.typ"';
+    const beforeLayout = frame;
+    send({method:"textDocument/didChange", params:{
+        textDocument:{uri:pathToFileURL(main).href, version:4},
+        contentChanges:[{text:longMain}]
+    }});
+    await until(() => frame > beforeLayout, "long manuscript");
+    async function lastPage(color) {
+        const result = await command("tinymist.exportSvg",main,{pages:["40"]},{write:false});
+        assert.equal(result.total_pages,40);
+        assert.equal(result.items.length,1);
+        assert.equal(result.items[0].page,39);
+        assert.ok(Buffer.from(result.items[0].data,"base64").toString().toLowerCase().includes(color));
+    }
+    await lastPage("243af2");
+    for (const [version, color] of [[4,"c34567"], [5,"2155b0"]]) {
+        const beforeEdit = frame;
+        send({method:"textDocument/didChange",params:{textDocument:{uri,version},
+            contentChanges:[{text:source(color)+"\n\nColumn 触媒 CO₂ $x^2$"}]}});
+        await until(() => frame > beforeEdit, "unsaved edit on page 40");
+        await lastPage(color);
+    }
+    jump = null;
+    await command("tinymist.scrollPreview",id,{event:"panelScrollTo",filepath:chapter,line:4,character:2});
+    await until(() => jump, "cursor on page 40");
+    assert.equal(jump[0],40);
+    assert.ok(jump.slice(1,3).every(v => Number.isFinite(v) && v>0));
+    assert.equal(fs.readFileSync(chapter,"utf8"),original);
+    assert.equal(fs.readFileSync(main,"utf8"),originalMain);
+    console.log("PASS 40-page reflow, Japanese chapter, math and unsaved edits");
     await command("tinymist.doKillPreview",id);
     console.log("PASS native Live protocol, in-memory SVG, unsaved include and both jump directions");
 }

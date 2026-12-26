@@ -458,16 +458,20 @@ impl Live {
         }
         self.reading.selection = Some((i, a, b));
         if editing {
-            if a < l || b > r {
-                self.reading.message = Some("Select text on a single line.".into());
-                cx.notify();
-                return;
-            }
+            let wrapped = a < l || b > r;
             let equation = click
                 .then(|| pdf_source::equation_number(&map.text, start, self.layout.size(i).w))
                 .flatten();
             let mut old = map.string(a, b).trim().to_owned();
-            let line = (!click).then(|| map.string(l, r).trim().to_owned());
+            // An empty line hint disables the unanchored fallback. Wrapped
+            // selections must resolve through a Tinymist source position.
+            let line = (!click).then(|| {
+                if wrapped {
+                    String::new()
+                } else {
+                    map.string(l, r).trim().to_owned()
+                }
+            });
             let mut fallback = None;
             if equation.is_some() {
                 old.clear();

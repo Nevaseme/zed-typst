@@ -236,7 +236,29 @@ $initialSettings="// user settings with comments`r`n{ `"font_family`": `"日本�
 [IO.File]::WriteAllText("$stock\..\extensions\index.json",'{"extensions":{"sample":{"dev":false},"orphan":{"dev":true}},"themes":{"Blue":{"extension":"sample"}}}')
 Invoke-Client integrate
 $marker="$env:ZTM_TEST_ROOT\integration.json"
+# Simulate an in-place install from before 2.6.1, then opt in to importing
+# the original Zed preferences. Never rewrite its existing working data.
+$recoveryMarker="$($env:ZTM_TEST_ROOT)Recovery\integration.json"
+$prior=Get-Content $marker -Raw|ConvertFrom-Json
+if($prior.profile -cnotmatch '^[a-f0-9]{32}$'){throw 'Fresh replacement did not import a profile'}
+$fresh="$env:ZTM_TEST_ROOT\profiles\$($prior.profile)"
+if([IO.File]::ReadAllText("$fresh\config\settings.json") -cne $initialSettings -or
+   !(Test-Path "$fresh\extensions\installed\sample\extension.toml")){throw 'Fresh replacement did not copy preferences'}
+$prior.PSObject.Properties.Remove('profile')
+$prior|ConvertTo-Json|Set-Content $marker -Encoding utf8NoBOM
+Copy-Item -LiteralPath $marker -Destination $recoveryMarker -Force
+$legacySettings="$env:ZTM_TEST_ROOT\data\config\settings.json"
+$legacyHash=(Get-FileHash $legacySettings).Hash
+$held=[IO.File]::Open($official,'Open','Read','Read')
+try{Invoke-Client import-profile 1}finally{$held.Dispose()}
+if((Get-Content $marker -Raw|ConvertFrom-Json).profile){throw 'Imported while Zed was open'}
+Invoke-Client import-profile
 $id=(Get-Content $marker -Raw|ConvertFrom-Json).profile
+Invoke-Client import-profile 1
+if((Get-Content $recoveryMarker -Raw|ConvertFrom-Json).profile -cne $id -or
+   (Get-Content $marker -Raw|ConvertFrom-Json).profile -cne $id -or
+   (Get-FileHash $legacySettings).Hash -ne $legacyHash){throw 'Legacy import replaced current settings or recovery record'}
+Write-Output 'PASS legacy import after upgrade, locked editor and repeated import'
 if($id -cnotmatch '^[a-f0-9]{32}$'){throw 'No isolated settings profile on replacement'}
 $working="$env:ZTM_TEST_ROOT\profiles\$id"
 foreach($file in 'settings.json','keymap.json','themes\色.json','snippets\rust.json'){

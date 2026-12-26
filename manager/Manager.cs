@@ -17,7 +17,7 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Zed Typst Manager")]
 #endif
 [assembly: AssemblyProduct("Zed Typst")]
-[assembly: AssemblyVersion("2.6.1.0")]
+[assembly: AssemblyVersion("2.6.2.0")]
 // csc.exe does not emit this attribute automatically. Let Windows negotiate TLS.
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
@@ -66,7 +66,7 @@ internal static partial class Manager {
     internal static string InstallDir {get;private set;}
     internal static readonly string Data=Path.Combine(Root,"data");
     internal static readonly string Example=Path.Combine(Root,"sample","main.typ");
-    static readonly string[] Commands="install update repair auto rollback official tabs pause resume integrate finish install-here".Split(' ');
+    static readonly string[] Commands="install update repair auto rollback official tabs pause resume integrate import-profile finish install-here".Split(' ');
     static readonly UTF8Encoding Utf8=new UTF8Encoding(false);
     internal static string Official {
         get {
@@ -585,6 +585,9 @@ internal static partial class Manager {
                     if(s.current!=null||Integrated)throw new InvalidOperationException("Already installed");
                     if(!ConfirmIntegration()){Progress(I18n.T("キャンセルしました。","Cancelled."),100);break;}
                     CheckAvailable();Update(s,cmd);break;
+                case "import-profile":
+                    ImportLegacyProfile(s);
+                    Progress(I18n.T("公式 Zed の設定を取り込みました。","Imported settings from Zed."),100);break;
                 case "integrate":
                     if(s.current==null||Integrated)throw new InvalidOperationException("Invalid installation state");
                     if(!ConfirmIntegration()){Progress(I18n.T("キャンセルしました。","Cancelled."),100);break;}

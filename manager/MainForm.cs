@@ -11,7 +11,7 @@ internal sealed class MainForm:ManagerWindow {
     readonly AutoSwitch follow;
     readonly ProgressBar bar;
     readonly ContextMenuStrip options,features;
-    readonly ToolStripMenuItem change,previous,repair,integrate,versions;
+    readonly ToolStripMenuItem change,previous,repair,integrate,versions,importProfile;
     readonly Timer timer=new Timer{Interval=600};
     readonly Icon editor;
     bool setting,waiting,official;
@@ -88,6 +88,10 @@ internal sealed class MainForm:ManagerWindow {
         });
         options.Items.Add(new ToolStripSeparator());
         integrate=Item(I18n.T("既存の Zed に導入…","Install in existing Zed…"),()=>{var path=Manager.PickEditor(this);if(path!=null)Start("integrate",path);});
+        importProfile=Item(I18n.T("公式 Zed の設定を取り込む…","Import settings from Zed…"),()=>{
+            if(Confirm(I18n.T("Zed を終了してください。公式版の設定と拡張機能をコピーし、次回からそちらを使います。現在の設定は別に残ります。取り込みますか？",
+                "Close Zed first. Use a copy of your original Zed settings and extensions starting next launch? Your current settings will be kept separately.")))Start("import-profile");
+        });
         change=Item(I18n.T("公式 Zed に切り替え","Switch to official Zed"),()=>{
             Start(Manager.State().tabs?"official":"tabs");
         });
@@ -234,6 +238,7 @@ internal sealed class MainForm:ManagerWindow {
             primary.Text=s.tabs?I18n.T("Zed Typst を起動","Open Zed Typst"):I18n.T("公式 Zed を起動","Open official Zed");
             primary.Enabled=!busy;
             integrate.Visible=!Manager.Integrated;
+            importProfile.Visible=!busy&&Manager.CanImportLegacyProfile(s);
             integrate.Enabled=versions.Enabled=!busy;
             settings.Enabled=features.Enabled=s.tabs&&!busy;
             menu.Enabled=!busy;

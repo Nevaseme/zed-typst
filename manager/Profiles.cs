@@ -136,6 +136,30 @@ internal static partial class Manager {
         }
         Save(Baseline(profile),baseline);
     }
+    internal static bool CanImportLegacyProfile(Selection state){
+        return Integrated&&!Pending&&state.current!=null&&ControllerVersion(state.Active())>=ProfileMinimum&&
+            String.IsNullOrEmpty(ReadIntegration().profile)&&(Directory.Exists(OriginalConfig)||Directory.Exists(OriginalExtensions));
+    }
+    // Earlier replacements used the same data directory as the separate
+    // install. Leave it intact. Publish the new profile only after validation.
+    static void ImportLegacyProfile(Selection state){
+        if(!CanImportLegacyProfile(state))throw new IOException(Changed);
+        CheckPaths();
+        var meta=ReadIntegration();
+        var slot=state.Active();
+        if(meta.slot!=slot.directory||Feed.Hash(Backup)!=meta.original||
+           Feed.Hash(InstallPath)!=meta.installed||Feed.Hash(EditorFile(slot))!=meta.installed)throw new IOException(Changed);
+        if(InUse())throw new IOException(I18n.T("Zed を終了してから再試行してください。","Close Zed and try again."));
+        var package=Feed.Verify(slot.PathName(),slot.tag,slot.manager);
+        meta.profile=Guid.NewGuid().ToString("N");
+        ImportProfile(meta);
+        PrepareTypst(ProfilePath(meta),slot.PathName(),package);
+        using(File.Open(InstallPath,FileMode.Open,FileAccess.ReadWrite,FileShare.None)){
+            var original=ReadIntegration();
+            try{RecordIntegration(meta);}
+            catch{RecordIntegration(original);throw;}
+        }
+    }
     static DialogResult ChooseRestore(Integration meta){
         string profile=ProfilePath(meta);
         bool canKeep=profile!=Data&&File.Exists(Baseline(profile))&&

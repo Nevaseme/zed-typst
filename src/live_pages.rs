@@ -16,16 +16,31 @@ pub const MAX_CACHE: usize = 36 * 1024 * 1024;
 #[derive(Default)]
 pub struct FrameHistory {
     pages: Vec<u8>,
+    preferred: Option<usize>,
 }
 
 impl FrameHistory {
+    pub fn preferred(&self) -> Option<usize> {
+        self.preferred
+    }
+
     pub fn repeated(&mut self, frame: &[u8]) -> bool {
+        self.preferred = None;
         let Some((pages, empty)) = Self::layout(frame) else {
             self.pages.clear();
             return false;
         };
         if empty && self.pages == pages {
             return true;
+        }
+        // Use a matching page table only as a scheduling hint. A hint never
+        // exempts any visible page from validation after a document change.
+        if self.pages.len() == pages.len() {
+            self.preferred = self
+                .pages
+                .chunks_exact(24)
+                .zip(pages.chunks_exact(24))
+                .position(|(before, after)| before != after);
         }
         self.pages.clear();
         self.pages.extend_from_slice(pages);
@@ -52,15 +67,20 @@ impl FrameHistory {
         #[rustfmt::skip]
         let [
             0, 0, page_offset, count @ 1..=4096, 0, 1, -24, 0, region_offset, 1, -24, 1, -20, 1,
-            3, _, gc, 5, _, fonts, 6, _, glyphs, 4, _, vectors, 7, -60, 0,
+            3, gc_offset, gc @ 0..=65536, 5, _, fonts, 6, _, glyphs, 4, _, vectors, 7, -60, 0,
             TSVR, 0, -68, 5,
         ] = words else { return None };
         if page_offset != -(count * 24 + 8) || region_offset != page_offset - 32 {
             return None;
         }
         let (items, pages) = head.split_at(head.len().checked_sub(count as usize * 24)?);
-        let empty =
-            items.len() == 32 && items[..24] == [0; 24] && [gc, fonts, glyphs, vectors] == [0; 4];
+        // After an edit the next cursor lookup may only retire old vector
+        // IDs. No live page changed if the entire page table still matches.
+        let retired = gc as usize * 16;
+        let empty = items.len() == retired + 32
+            && gc_offset == page_offset - 84 - retired as i32
+            && items[retired..retired + 24] == [0; 24]
+            && [fonts, glyphs, vectors] == [0; 3];
         Some((pages, empty))
     }
 }
@@ -248,6 +268,23 @@ impl Layout {
         }
         self.clamp();
     }
+    pub fn cursor_on(
+        &self,
+        page: usize,
+        position: Option<(usize, f32, f32)>,
+    ) -> Option<(f32, f32)> {
+        let (index, x, y) = position?;
+        let size = self.size(page);
+        if page != index
+            || page >= self.total
+            || !(0.0..=size.w).contains(&x)
+            || !(0.0..=size.h).contains(&y)
+        {
+            return None;
+        }
+        let scale = self.width() / size.w;
+        Some((x * scale, y * scale))
+    }
     pub fn jump(&mut self, index: usize, x: f32, y: f32) {
         let s = self.size(index);
         let scale = self.width() / s.w;
@@ -273,6 +310,11 @@ impl Layout {
         let scale = self.size(p.index).w / self.width();
         Some((p.index, col * scale, (y - p.top) * scale))
     }
+}
+
+// panelScrollTo uses Typst's line_column_to_byte, unlike UTF-16 LSP ranges.
+pub fn preview_column<'a>(chunks: impl Iterator<Item = &'a str>) -> u32 {
+    chunks.map(|s| s.chars().count() as u32).sum()
 }
 
 pub fn parse_jump(data: &[u8]) -> Option<(usize, f32, f32)> {
@@ -974,6 +1016,76 @@ mod tests {
         ];
         frame.extend(trailer.into_iter().flat_map(i32::to_le_bytes));
         frame
+    }
+
+    #[test]
+    fn page_hint_follows_the_edited_page_and_resets_on_unknown_data() {
+        let mut h = FrameHistory::default();
+        let mut frame = cursor_frame(7);
+        let first = frame[40..64].to_vec();
+        frame.splice(64..64, first);
+        let n = frame.len();
+        for (word, value) in [
+            (2, -56i32),
+            (3, 2),
+            (8, -88),
+            (15, -140),
+            (18, -152),
+            (21, -152),
+            (24, -152),
+        ] {
+            let offset = n - 132 + word * 4;
+            frame[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        assert!(!h.repeated(&frame));
+        assert_eq!(h.preferred(), None);
+        frame[64] ^= 1;
+        assert!(!h.repeated(&frame));
+        assert_eq!(h.preferred(), Some(1));
+        frame[40] ^= 1;
+        assert!(!h.repeated(&frame));
+        assert_eq!(h.preferred(), Some(0));
+        assert!(!h.repeated(b"new,"));
+        assert_eq!(h.preferred(), None);
+    }
+
+    #[test]
+    fn garbage_collection_alone_does_not_export_pages() {
+        let mut history = FrameHistory::default();
+        let mut frame = cursor_frame(42);
+        assert!(!history.repeated(&frame));
+        // Tinymist retires one 16-byte vector after an edit. The page
+        // table and the three other module lists are unchanged.
+        frame.splice(8..8, [57; 16]);
+        let n = frame.len();
+        frame[n - 72..n - 68].copy_from_slice(&(-132i32).to_le_bytes());
+        frame[n - 68..n - 64].copy_from_slice(&1i32.to_le_bytes());
+        assert!(history.repeated(&frame));
+        frame[56] ^= 1;
+        assert!(!history.repeated(&frame));
+        frame[n - 68..n - 64].copy_from_slice(&2i32.to_le_bytes());
+        assert!(!history.repeated(&frame));
+    }
+
+    #[test]
+    fn preview_coordinates_count_non_bmp_characters_once() {
+        assert_eq!(preview_column(["A😀", "触媒𝑥"].into_iter()), 5);
+        assert_eq!(preview_column([""].into_iter()), 0);
+    }
+
+    #[test]
+    fn cursor_is_visible_without_scrolling_and_tracks_zoom() {
+        let mut l = sample();
+        let position = parse_jump(b"jump,1 90 120").unwrap();
+        l.jump(position.0, position.1, position.2);
+        assert_eq!(l.y, 0.);
+        assert_eq!(l.cursor_on(0, Some(position)), Some((90., 120.)));
+        assert_eq!(l.cursor_on(1, Some(position)), None);
+        assert_eq!(l.cursor_on(0, None), None);
+        assert_eq!(l.cursor_on(0, Some((0, 900., 10.))), None);
+        l.resize(620., 800., 2., (0., 0.));
+        assert_eq!(l.cursor_on(0, Some(position)), Some((180., 240.)));
+        assert_eq!(l.cursor_on(3, Some((3, 50., 60.))), Some((75., 90.)));
     }
 
     #[test]

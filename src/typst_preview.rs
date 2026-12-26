@@ -617,7 +617,7 @@ impl Preview {
                     let path = path_of(&source(&editor, cx)?, cx)?;
                     let pos = editor.update(cx, |editor, cx| {
                         let snapshot = editor.display_snapshot(cx);
-                        let point = editor.selections.newest(&snapshot).head();
+                        let mut point = editor.selections.newest(&snapshot).head();
                         let buffer = snapshot.buffer_snapshot();
                         // There is no source span at EOF. Use the preceding
                         // visible character and preserve UTF-16 boundaries.
@@ -626,13 +626,19 @@ impl Preview {
                             for ch in buffer.reversed_chars_at(offset).take(128) {
                                 offset = offset - ch.len_utf8();
                                 if !ch.is_whitespace() {
-                                    return language::point_to_lsp(
-                                        buffer.offset_to_point_utf16(offset),
-                                    );
+                                    point = buffer.offset_to_point_utf16(offset);
+                                    break;
                                 }
                             }
                         }
-                        language::point_to_lsp(point)
+                        let mut start = point;
+                        start.column = 0;
+                        lsp::Position {
+                            line: point.row,
+                            character: live_pages::preview_column(
+                                buffer.text_for_range(start..point),
+                            ),
+                        }
                     });
                     Some((path, pos))
                 })
@@ -762,7 +768,10 @@ impl Preview {
     fn toggle(&mut self, cx: &mut Context<Self>) {
         self.follow = !self.follow;
         if let Some(view) = &self.live {
-            view.update(cx, |v, _| v.follow(self.follow));
+            view.update(cx, |v, cx| {
+                v.follow(self.follow);
+                cx.notify();
+            });
         }
         self.schedule_sync(cx);
         cx.notify();

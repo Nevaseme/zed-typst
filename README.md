@@ -13,7 +13,9 @@ Setup downloads and installs the editor and Tinymist. You don't need to install 
 - **Install as a separate editor** keeps Zed intact and uses separate settings and extensions. Open **Zed Typst** from Start.
 - **Replace existing Zed** backs up the editor and copies your settings, key bindings, themes, snippets, tasks and extensions. Close Zed first. If needed, use **Select Zed.exe** to locate the original editor. Open **Zed** as usual.
 
-Setup and Manager 2.6.1 or later import settings from Zed's default Windows profile at replacement time. They skip linked development extensions and use the bundled Typst extension.
+Setup copies settings from Zed's default Windows profile, skips linked development extensions and uses the bundled Typst extension.
+
+If you replaced Zed with version 2.6.0 or earlier, update, close Zed and choose **More → Import settings from Zed…** in Manager. The next launch uses a copy of your original Zed preferences. Your previous settings stay in a separate folder.
 
 Click **Install**. After installation you can delete Setup. Keep **Zed Typst Manager** for updates and recovery.
 
@@ -24,6 +26,8 @@ To replace Zed later, open **More → Install in existing Zed…** in Manager an
 1. Open a `.typ` or Markdown file. For a multi-file paper, open the main file first. Only trust projects you know.
 2. Press **F8** or **Ctrl+K** followed by **V**. The preview opens on the right.
 3. Edit your source. Live preview updates without saving. Click text to return to the source, or turn off **Follow** to keep your reading position while you type.
+
+With **Follow** on, the Typst **Live** preview marks the source location in blue. Several cursor positions in the same paragraph can map to the same line.
 
 In Typst, drag over text on a page and press **Ctrl+C** to copy it. Use **Ctrl+click** to open a link in Live. **Window** moves the preview to another window. **Dock** or closing that window brings it back.
 
@@ -46,7 +50,7 @@ Save your source first. These views update when you save.
 | View | What you can do |
 | --- | --- |
 | **PDF** | Check pagination, use **Find** to search, or export a copy with **Save PDF**. |
-| **Edit PDF** | Click text or select part of a line to edit it. Check the file, line number and proposed change, then choose **Apply and save**. |
+| **Edit PDF** | Click or drag to edit text. You can select across a line wrap on the same page if the text occupies one source line. Check the file, line number and proposed change, then choose **Apply and save**. |
 | **Draft** | Replace images and supported figures with placeholders while writing. |
 | **Low RAM** | Read one page at a time. Return to **Live** to resume completions and diagnostics. |
 

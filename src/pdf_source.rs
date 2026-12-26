@@ -27,7 +27,11 @@ pub(super) fn locate_mapped(
 ) -> Result<Target> {
     const MISMATCH: &str = "The PDF and source position disagree. Refresh or edit the source.";
     ensure!(
-        !value.trim().is_empty() && value.len() <= 2048 && !value.chars().any(char::is_control),
+        !value.trim().is_empty()
+            && value.len() <= 2048
+            && value
+                .lines()
+                .all(|s| !s.trim().is_empty() && !s.chars().any(char::is_control)),
         "{MISMATCH}"
     );
     let (file, source) = files
@@ -58,13 +62,31 @@ pub(super) fn locate_mapped(
     }
     ensure!(col == 0, "{MISMATCH}");
     let mixed = value.chars().any(japanese) && value.chars().any(western);
-    let (needle, _) = compact(value, mixed);
+    // A visual wrap in the PDF may replace one source space, or no
+    // character at all. No source newline, code or punctuation may be
+    // skipped. Recheck the exact source literal when applying the edit.
+    let mut runs = value.lines().map(|s| compact(s.trim(), mixed).0);
+    let needle = runs.next().ok_or_else(|| anyhow::anyhow!("{MISMATCH}"))?;
+    let more: Vec<_> = runs.collect();
     let (line, removed) = compact(row, mixed);
     let mut found = None;
     let mut cursor = 0;
     while let Some(next) = line[cursor..].find(needle.as_ref()) {
         let start = cursor + next;
-        let end = start + needle.len();
+        let mut end = start + needle.len();
+        cursor = start + needle.chars().next().unwrap().len_utf8();
+        if !more.iter().all(|part| {
+            if line[end..].starts_with(' ') {
+                end += 1;
+            }
+            if !line[end..].starts_with(part.as_ref()) {
+                return false;
+            }
+            end += part.len();
+            true
+        }) {
+            continue;
+        }
         let left = start + removed.partition_point(|&n| n <= start);
         let right = end + removed.partition_point(|&n| n < end);
         if left > offset {
@@ -74,7 +96,6 @@ pub(super) fn locate_mapped(
             ensure!(found.is_none(), "{AMBIGUOUS}");
             found = Some(base + left..base + right);
         }
-        cursor = start + needle.chars().next().unwrap().len_utf8();
     }
     let span = found.ok_or_else(|| anyhow::anyhow!("{MISMATCH}"))?;
     ensure!(
@@ -346,11 +367,11 @@ pub(super) fn locate_equation(
                 "同じ式番号が複数あります。原稿で編集してください。"
             );
             ensure!(
-                items.len() == 5
+                (items.len() == 5 || (items.len() == 6 && items[4].kind() == Comma))
                     && items[0].kind() == LeftParen
                     && items[2].kind() == Comma
                     && items[3].kind() == Equation
-                    && items[4].kind() == RightParen
+                    && items[items.len() - 1].kind() == RightParen
                     && simple_equation(&items[3]),
                 "この数式は原稿で編集してください。"
             );
@@ -451,6 +472,44 @@ mod tests {
         assert_eq!(&t.source[t.span], "CeO₂触媒");
         assert!(locate_mapped(files(), "Same line", &hint(0, 2), Some("#read(\"x\")")).is_err());
     }
+    #[test]
+    fn wrapped_pdf_selection_must_be_one_literal_at_the_source_anchor() {
+        let point = SourcePoint {
+            file: "chapter.typ".into(),
+            row: 0,
+            col: 11,
+        };
+        let text = "Ru/CeO₂触媒上でのCO₂の水素化では、次の二つの反応が起こる#refno(1)。";
+        let files = || vec![(point.file.clone(), text.into())];
+        let found =
+            locate_mapped(files(), "CeO₂ 触媒上での\r\nCO₂ の水素化", &point, None).unwrap();
+        assert_eq!(&found.source[found.span], "CeO₂触媒上でのCO₂の水素化");
+        assert!(locate_mapped(files(), "水素化\n反応", &point, None).is_err());
+        assert!(locate_mapped(files(), "起こる\n(1)", &point, None).is_err());
+        let english = || vec![(point.file.clone(), "First visible phrase".into())];
+        let found = locate_mapped(
+            english(),
+            "First visible\nphrase",
+            &point,
+            Some("New phrase"),
+        )
+        .unwrap();
+        assert_eq!(found.span, 0..20);
+        assert!(locate_mapped(english(), "First\nphrase", &point, None).is_err());
+    }
+
+    #[test]
+    fn numbered_equation_with_trailing_comma_keeps_the_call() {
+        let text = r#"#eq(1, $ "CO"_2 + "H"_2 arrow.r "CO" + "H"_2"O" $,)"#;
+        let target =
+            locate_equation([("paper.typ".into(), text.into())], 1, Some("a arrow.r b")).unwrap();
+        assert_eq!(
+            &text[target.span],
+            r#""CO"_2 + "H"_2 arrow.r "CO" + "H"_2"O""#
+        );
+        assert!(locate_equation([("bad.typ".into(), "#eq(1,$ a $, x)".into())], 1, None).is_err());
+    }
+
     #[test]
     fn diff_focuses_the_changed_characters_even_in_long_lines() {
         let prefix = "文".repeat(320);

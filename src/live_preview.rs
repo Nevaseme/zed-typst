@@ -160,6 +160,7 @@ pub(super) struct Live {
     scale: f32,
     layout: Layout,
     pages: BTreeMap<usize, Page>,
+    preferred: Option<usize>,
     revision: u64,
     rendering: Option<Task<()>>,
     prefetch: Option<Task<()>>,
@@ -173,6 +174,8 @@ pub(super) struct Live {
     ready: Arc<AtomicBool>,
     follow: bool,
     pending: Option<(usize, f32, f32)>,
+    // Keep the page-space source anchor after the scroll has completed.
+    cursor: Option<(usize, f32, f32)>,
     failure: Option<SharedString>,
     drag: Option<(f32, f32)>,
     reading: Reading,
@@ -192,7 +195,7 @@ pub(super) async fn connect(
 }
 
 enum Update {
-    Changed(Option<Pending>),
+    Changed(Option<Pending>, Option<usize>),
     Unchanged,
     Jump((usize, f32, f32)),
 }
@@ -235,10 +238,16 @@ async fn watch(
                         Update::Unchanged
                     } else {
                         let job = idle.try_lock().ok().and_then(|mut slot| slot.take());
-                        Update::Changed(job.map(|mut job| {
-                            job.target.revision += 1;
-                            job.start(&executor)
-                        }))
+                        let preferred = frames.preferred();
+                        let eager =
+                            job.filter(|job| preferred.is_none_or(|i| i == job.target.index));
+                        Update::Changed(
+                            eager.map(|mut job| {
+                                job.target.revision += 1;
+                                job.start(&executor)
+                            }),
+                            preferred,
+                        )
                     }
                 } else if let Some(pos) = pages::parse_jump(&raw) {
                     Update::Jump(pos)
@@ -310,6 +319,7 @@ impl Live {
             scale: 1.,
             layout: Layout::new(),
             pages: BTreeMap::new(),
+            preferred: None,
             revision: u64::from(session.is_none()),
             rendering: None,
             prefetch: None,
@@ -323,6 +333,7 @@ impl Live {
             ready,
             follow,
             pending: None,
+            cursor: None,
             failure: None,
             drag: None,
             restore_position: None,
@@ -338,11 +349,13 @@ impl Live {
         self.visible = false;
         self.window = None;
         self.pending = None;
+        self.cursor = None;
         self.drag = None;
     }
     pub(super) fn follow(&mut self, value: bool) {
         self.follow = value;
         self.pending = None;
+        self.cursor = None;
     }
     pub(super) fn take_click(&mut self) -> bool {
         self.visible
@@ -412,7 +425,11 @@ impl Live {
             let area = (p.top + p.height).min(self.layout.height) - p.top.max(0.);
             // Age comes before area so a second visible page cannot starve
             // when the author keeps typing faster than we can rasterize.
-            (self.pages.get(&p.index).map(|p| p.revision), -(area as i32))
+            (
+                self.pages.get(&p.index).map(|p| p.revision),
+                self.preferred != Some(p.index),
+                -(area as i32),
+            )
         });
         slots
             .into_iter()
@@ -475,6 +492,10 @@ impl Live {
                         .clicked
                         .is_none_or(|t| t.elapsed() > Duration::from_millis(200))
                 {
+                    if self.cursor != Some(pos) {
+                        self.cursor = Some(pos);
+                        cx.notify();
+                    }
                     self.pending = Some(pos);
                     self.apply_jump(cx);
                 }
@@ -485,7 +506,10 @@ impl Live {
                 return;
             }
             Update::Unchanged => None,
-            Update::Changed(pending) => pending,
+            Update::Changed(pending, preferred) => {
+                self.preferred = preferred;
+                pending
+            }
         };
         self.reading.invalidate();
         self.prefetch = None;
@@ -872,9 +896,13 @@ impl Live {
                         if let (Some(ws), Some(editor)) = (workspace, editor) {
                             ws.update(cx, |ws, cx| ws.activate_item(&editor, true, true, win, cx));
                         }
-                        view.update(cx, |v, _| {
+                        view.update(cx, |v, cx| {
                             if v.visible && v.sender.try_send(format!("src-point {pos}")).is_ok() {
                                 v.clicked = Some(Instant::now());
+                                if v.follow {
+                                    v.cursor = Some((index, x, y));
+                                    cx.notify();
+                                }
                                 log::debug!("Live click {pos}");
                             }
                         })
@@ -926,6 +954,23 @@ impl Live {
                     }
                 }
                 self.highlight(win, rect.index, origin, f32::from(area.size.width), p);
+                // Tinymist returns the baseline of a text span, not a glyph
+                // offset. Mark the line without covering any glyphs or
+                // invalidating the page bitmap on caret moves.
+                if let Some((x, y)) = l.cursor_on(rect.index, self.cursor) {
+                    let h = (13. * l.width() / l.size(rect.index).w).clamp(9., 36.);
+                    let top = (y - h * 0.8).clamp(0., (rect.height - h).max(0.));
+                    let band = Bounds::new(
+                        origin + point(px(0.), px(top)),
+                        size(area.size.width, px(h.min(rect.height))),
+                    );
+                    win.paint_quad(gpui::fill(band, gpui::rgba(0x1976d218)));
+                    let marker = Bounds::new(
+                        origin + point(px((x - 3.).max(0.)), px(top)),
+                        size(px(2.5), band.size.height),
+                    );
+                    win.paint_quad(gpui::fill(marker, gpui::rgba(0x086bd6e0)));
+                }
                 if ok {
                     self.ready.store(true, Ordering::Release);
                     if !p.painted.replace(true) {
