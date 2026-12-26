@@ -16,7 +16,7 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Zed Typst Manager")]
 #endif
 [assembly: AssemblyProduct("Zed Typst")]
-[assembly: AssemblyVersion("2.4.0.0")]
+[assembly: AssemblyVersion("2.5.0.0")]
 // csc.exe does not emit this attribute automatically. Let Windows negotiate TLS.
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
@@ -25,6 +25,7 @@ internal sealed class Slot {
     public string tag {get;set;}
     public string directory {get;set;}
     public string manager {get;set;}
+    public string managerVersion {get;set;}
     public string index {get;set;}
     public string PathName(){
         if(!Feed.Tag.IsMatch(tag??"") || !Regex.IsMatch(directory??"",@"\A[0-9a-f]{16}\z") ||
@@ -170,9 +171,8 @@ internal static partial class Manager {
     internal static bool MissingManager(){
         var current=State().current;
         if(current==null)return Integrated;
-        if(!File.Exists(Path.Combine(InstallDir,Feed.Program)))return true;
-        string file=Path.Combine(current.PathName(),Feed.Program);
-        return !File.Exists(file)||Feed.Hash(file)!=current.manager;
+        if(!File.Exists(Controller))return true;
+        return !String.IsNullOrEmpty(current.managerVersion)&&Feed.Hash(Controller)!=current.manager;
     }
     internal static int RestoreFromSetup(){
         if(!Integrated)throw new InvalidOperationException("No integration record");
@@ -181,16 +181,22 @@ internal static partial class Manager {
     internal static void OpenManager(){
         var current=State().current;
         if(current==null)throw new IOException("Missing installation");
-        string file=Path.Combine(current.PathName(),Feed.Program);
+        string file=String.IsNullOrEmpty(current.managerVersion)?CheckedController(current):Controller;
         if(Feed.Hash(file)!=current.manager)throw new IOException(Changed);
-        CopyMissing(file,Path.Combine(InstallDir,Feed.Program));
         Process.Start(new ProcessStartInfo(file,"--manager"){UseShellExecute=false,WorkingDirectory=Root});
     }
 #endif
     internal static Process StartWorker(string cmd){
         if(!Allowed(cmd))throw new ArgumentException(cmd);
         if(Busy())return null;
-        return Process.Start(new ProcessStartInfo(Application.ExecutablePath,"--"+cmd){UseShellExecute=false,WorkingDirectory=Root,CreateNoWindow=true});
+#if TEST
+        string file=Application.ExecutablePath;
+#else
+        var current=State().current;
+        string file=Controller;
+        if(current==null||Feed.Hash(file)!=current.manager)throw new IOException(Changed);
+#endif
+        return Process.Start(new ProcessStartInfo(file,"--"+cmd){UseShellExecute=false,WorkingDirectory=Root,CreateNoWindow=true});
     }
     internal static void Auto(){
         try{if(Due(State()))StartWorker("auto");}
@@ -279,8 +285,6 @@ internal static partial class Manager {
         var keys=Path.Combine(config,"keymap.json");
         if(!File.Exists(keys))File.WriteAllText(keys,DefaultKeys,Utf8);
         CopyMissing(Path.Combine(dir,"example.typ"),Example);
-        // The installed launcher comes exclusively from the verified package.
-        CopyMissing(Path.Combine(dir,Feed.Program),Path.Combine(InstallDir,Feed.Program));
     }
     static void CheckEditor(string dir){
         var start=new ProcessStartInfo(Path.Combine(dir,Feed.Editor),"--foreground --dump-all-actions"){
@@ -297,11 +301,110 @@ internal static partial class Manager {
             if(!list.Contains("markdown::OpenPreviewToTheSide"))throw new InvalidDataException(I18n.T("Markdown プレビューが見つかりません。","Markdown preview is missing."));
         }
     }
+    static string Controller {get{return Path.Combine(InstallDir,Feed.Program);}}
+    static Version ControllerVersion(Slot slot){
+        return String.IsNullOrEmpty(slot.managerVersion)?AssemblyNameForSlot(slot.PathName()):new Version(slot.managerVersion);
+    }
+    static string CheckedController(Slot slot){
+        var dir=slot.PathName();
+        var index=Path.Combine(dir,"package.json");
+        if((File.GetAttributes(Path.GetDirectoryName(dir))&FileAttributes.ReparsePoint)!=0||
+           (File.GetAttributes(dir)&FileAttributes.ReparsePoint)!=0||Feed.Hash(index)!=slot.index)throw new IOException(Changed);
+        var p=Feed.Read<Package>(index);
+        var path=Path.Combine(dir,Feed.Program);
+        if(p.tag!=slot.tag||p.files[Feed.Program]!=slot.manager||
+           (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0||Feed.Hash(path)!=slot.manager)throw new IOException(Changed);
+        return path;
+    }
+    static bool CleanControllers(Selection s){
+        bool done=true;
+        if(s.current==null||!File.Exists(Controller)||Feed.Hash(Controller)!=s.current.manager)return true;
+        foreach(var slot in new[]{s.current,s.previous}){
+            if(slot==null||String.IsNullOrEmpty(slot.managerVersion)||!File.Exists(Path.Combine(slot.PathName(),Feed.Program)))continue;
+            try{File.Delete(CheckedController(slot));}
+            catch(IOException){done=false;}
+            catch(UnauthorizedAccessException){done=false;}
+        }
+        foreach(string file in Directory.EnumerateFiles(InstallDir,".manager-*.retired")){
+            var match=Regex.Match(Path.GetFileName(file),@"\A\.manager-([a-f0-9]{64})-[a-f0-9]{32}\.retired\z");
+            if(!match.Success)continue;
+            try{
+                if((File.GetAttributes(file)&FileAttributes.ReparsePoint)==0&&Feed.Hash(file)==match.Groups[1].Value)File.Delete(file);
+            }catch(IOException){done=false;}
+            catch(UnauthorizedAccessException){done=false;}
+        }
+        return done;
+    }
+    static bool retryCleanup;
+    static void Tidy(Selection s){
+        try{retryCleanup=!CleanControllers(s);}
+        catch(Exception e){WriteLog("Manager cleanup deferred: "+e.Message);}
+    }
+    // Keep the controller selected by the newest release, independently of
+    // which editor is active. Save the state before removing verified copies.
+    static void CommitManager(Selection s,string download=null){
+        var slot=s.current;
+        string old=File.Exists(Controller)?Feed.Hash(Controller):null;
+        foreach(var entry in new[]{slot,s.previous}){
+            if(entry==null||!String.IsNullOrEmpty(entry.managerVersion))continue;
+            try{
+                var source=old==entry.manager?Controller:download!=null&&entry==slot?download:CheckedController(entry);
+                entry.managerVersion=AssemblyName.GetAssemblyName(source).Version.ToString();
+            }
+            catch(Exception){if(entry==slot)throw;}
+        }
+        string backup=null;
+        bool changed=old!=slot.manager;
+        if(changed){
+            string source=download??CheckedController(slot);
+            if(Feed.Hash(source)!=slot.manager)throw new IOException(Changed);
+            string temp=Controller+"."+Guid.NewGuid().ToString("N")+".tmp";
+            try{
+                File.Copy(source,temp);
+                if(Feed.Hash(temp)!=slot.manager)throw new IOException(Changed);
+                if(old==null)File.Move(temp,Controller);
+                else{
+                    if((File.GetAttributes(Controller)&FileAttributes.ReparsePoint)!=0||
+                       FileVersionInfo.GetVersionInfo(Controller).ProductName!="Zed Typst"||
+                       AssemblyName.GetAssemblyName(Controller).Name!="Zed-Typst-Manager")throw new IOException(Changed);
+                    backup=Path.Combine(InstallDir,".manager-"+old+"-"+Guid.NewGuid().ToString("N")+".retired");
+                    File.Replace(temp,Controller,backup);
+                }
+            }finally{if(File.Exists(temp))File.Delete(temp);}
+        }
+        try{Save("state.json",s);}
+        catch{
+            if(backup!=null)File.Replace(backup,Controller,null);
+            else if(changed&&File.Exists(Controller)&&Feed.Hash(Controller)==slot.manager)File.Delete(Controller);
+            throw;
+        }
+        Tidy(s);
+    }
+    static void RestoreManager(Selection s){
+        var slot=s.current;
+        if(File.Exists(Path.Combine(slot.PathName(),Feed.Program))){
+            // Pre-2.5 Managers still require their original package layout.
+            if(AssemblyNameForSlot(slot.PathName())<new Version(2,5,0,0))CopyMissing(CheckedController(slot),Controller);
+            else CommitManager(s);
+        }
+        else{
+            var release=Feed.ByTag(slot.tag);
+            var asset=release.assets.Single(a=>a.name==Feed.Program);
+            if(asset.digest!="sha256:"+slot.manager)throw new IOException(Changed);
+            string temp=Controller+"."+Guid.NewGuid().ToString("N")+".download";
+            try{
+                Feed.Download(asset,temp);
+                CommitManager(s,temp);
+            }finally{if(File.Exists(temp))File.Delete(temp);}
+        }
+        CreateShortcut(false,true,true);
+        Progress(I18n.T("Manager を復元しました。","Manager restored."),100);
+    }
     static void ValidateSlot(Slot slot) {
         var dir=slot.PathName();
         if(Feed.Hash(Path.Combine(dir,"package.json"))!=slot.index)throw new InvalidDataException(I18n.T("管理ファイルが破損しています。","Damaged installation records."));
-        var p=Feed.Verify(dir,slot.tag);
-        if(Integrated&&AssemblyNameForSlot(dir)<IntegrationMinimum)throw new IOException(SeparateOnly);
+        var p=Feed.Verify(dir,slot.tag,slot.manager);
+        if(Integrated&&ControllerVersion(slot)<IntegrationMinimum)throw new IOException(SeparateOnly);
         CheckEditor(dir);Prepare(dir,p);
     }
     static void WriteLog(string message){
@@ -323,8 +426,8 @@ internal static partial class Manager {
                 for(var d=Path.GetDirectoryName(file);d!=dir;d=Path.GetDirectoryName(d))
                     if((File.GetAttributes(d)&FileAttributes.ReparsePoint)!=0)return;
             }
-            var checkedFiles=Feed.Verify(dir,slot.tag);
-            var files=checkedFiles.files.Keys.Select(k=>Path.Combine(dir,k)).ToArray();
+            var checkedFiles=Feed.Verify(dir,slot.tag,slot.manager);
+            var files=checkedFiles.files.Keys.Where(k=>k!=Feed.Program||File.Exists(Path.Combine(dir,k))).Select(k=>Path.Combine(dir,k)).ToArray();
             foreach(var f in files)using(File.Open(f,FileMode.Open,FileAccess.ReadWrite,FileShare.None)){}
             foreach(var f in files)File.Delete(f);
             File.Delete(Path.Combine(dir,"package.json"));
@@ -383,12 +486,13 @@ internal static partial class Manager {
             var p=Feed.Extract(delta==null?archive:update,dir,release,delta==null?null:s.current.PathName());
             Progress(I18n.T("エディタを確認中…","Checking editor…"),97);
             CheckEditor(dir);
-            string nextManager=AssemblyName.GetAssemblyName(Path.Combine(dir,Feed.Program)).Version.ToString(3);
-            if(Integrated&&AssemblyNameForSlot(dir)<IntegrationMinimum)
+            Version version=AssemblyNameForSlot(dir);
+            string nextManager=version.ToString(3);
+            if(Integrated&&version<IntegrationMinimum)
                 throw new IOException(SeparateOnly);
             Prepare(dir,p);
             Slot before=s.Active();
-            var next=new Slot{tag=p.tag,directory=slotId,manager=p.files[Feed.Program],index=Feed.Hash(Path.Combine(dir,"package.json"))};
+            var next=new Slot{tag=p.tag,directory=slotId,manager=p.files[Feed.Program],managerVersion=version.ToString(),index=Feed.Hash(Path.Combine(dir,"package.json"))};
             Slot old;
             if(select&&next.Revision()<s.current.Revision()){
                 old=s.previous;
@@ -435,17 +539,18 @@ internal static partial class Manager {
             var s=State();
             if(Integrated&&(!File.Exists(Record)||!File.Exists(Marker)))ProtectOriginal();
             if(cmd=="protect")return 0;
+            if(cmd=="tidy"){Tidy(s);return 0;}
+            if(cmd=="consolidate"){
+                if(s.current!=null&&String.IsNullOrEmpty(s.current.managerVersion))CommitManager(s);
+                else Tidy(s);
+                return 0;
+            }
             if(cmd=="setup-repair"){
                 if(s.current==null&&!Integrated)throw new IOException("No installation to repair");
-                if(s.current!=null&&!File.Exists(Path.Combine(InstallDir,Feed.Program))){
-                    var manager=Path.Combine(s.current.PathName(),Feed.Program);
-                    if(File.Exists(manager)&&Feed.Hash(manager)==s.current.manager){
-                        CopyMissing(manager,Path.Combine(InstallDir,Feed.Program));
-                        CreateShortcut(false,true,true);
-                        Progress(I18n.T("Manager を復元しました。","Manager restored."),100);return 0;
-                    }
-                }
                 Directory.CreateDirectory(InstallDir);
+                if(s.current!=null&&!File.Exists(Controller)&&File.Exists(Path.Combine(s.current.PathName(),Feed.Editor))){
+                    RestoreManager(s);return 0;
+                }
                 cmd="repair";
             }
             if(cmd=="install"||cmd=="install-here"){
@@ -486,7 +591,7 @@ internal static partial class Manager {
                     Progress(I18n.T("前の版を確認中…","Checking previous version…"),30);
                     // Keep the newer controller when the older build predates version selection.
                     if(s.previous.picked||s.usePrevious||Integrated||
-                       AssemblyNameForSlot(s.previous.PathName())<typeof(Manager).Assembly.GetName().Version)
+                       s.previous.manager!=s.current.manager||ControllerVersion(s.previous)<typeof(Manager).Assembly.GetName().Version)
                         Choose(s,!s.usePrevious,true);
                     else{
                         ValidateSlot(s.previous);
@@ -571,20 +676,18 @@ internal static partial class Manager {
             Application.Run(new SetupForm());
 #else
             var s=State();
-#if !TEST
-            // A tiny stable launcher follows the same verified release pointer
-            // as the editor. Never replace an executable that may still be running.
-            if(s.current!=null){
-                string active=Path.Combine(s.current.PathName(),Feed.Program);
-                if(!String.Equals(active,Application.ExecutablePath,StringComparison.OrdinalIgnoreCase)&&File.Exists(active)&&
-                   Feed.Hash(active)==s.current.manager && Feed.Hash(Application.ExecutablePath)!=s.current.manager){
-                    using(var next=Process.Start(new ProcessStartInfo(active,String.Join(" ",args.Select(Quote))){UseShellExecute=false})){
-                        if(worker){next.WaitForExit();return next.ExitCode;}
-                        return 0;
-                    }
+            if(flag=="--tidy"){
+                for(int i=0;i<12;i++){
+                    if(Run("tidy")==0&&!retryCleanup)return 0;
+                    Thread.Sleep(100);
                 }
+                return 0;
             }
-#endif
+            if(s.current!=null&&(String.IsNullOrEmpty(s.current.managerVersion)||
+               File.Exists(Path.Combine(s.current.PathName(),Feed.Program))||
+               (s.previous!=null&&File.Exists(Path.Combine(s.previous.PathName(),Feed.Program)))||
+               (Directory.Exists(InstallDir)&&Directory.EnumerateFiles(InstallDir,".manager-*.retired").Any())))
+                Run("consolidate");
             if(worker)return Run(flag.Substring(2));
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
@@ -607,10 +710,23 @@ internal static partial class Manager {
             return 0;
         }catch(Exception e){
             string message=e.GetBaseException().Message;
+            if(flag=="--tidy")return 1;
             if(worker){
                 try{Progress(message,error:true);WriteLog(flag+" "+message);}catch(Exception){}
             }else MessageBox.Show(message,Application.ProductName,MessageBoxButtons.OK,MessageBoxIcon.Warning);
             return 1;
+        }finally{
+#if !TEST
+            // Windows can hold a mapped executable until the process exits.
+            // One short retry, with a fallback on the next normal launch.
+            if(retryCleanup&&flag!="--tidy"){
+                try{
+                    var current=State().current;
+                    if(current!=null&&Feed.Hash(Controller)==current.manager)
+                        Process.Start(new ProcessStartInfo(Controller,"--tidy"){UseShellExecute=false,CreateNoWindow=true});
+                }catch(Exception){}
+            }
+#endif
         }
     }
 }

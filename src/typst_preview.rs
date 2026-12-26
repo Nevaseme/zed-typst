@@ -181,7 +181,7 @@ fn schedule_updates(cx: &mut App) {
     {
         return;
     }
-    let manager = slot.join("Zed-Typst-Manager.exe");
+    let manager = program_dir(&root).join("Zed-Typst-Manager.exe");
     if integrated.is_some() {
         let path = manager.clone();
         let base = root.clone();

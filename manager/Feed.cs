@@ -137,7 +137,7 @@ internal static class Feed {
     }
     public static void Download(Asset asset,string target) {
 #if TEST
-        var source=Environment.GetEnvironmentVariable(asset.name==Archive?"ZTM_TEST_ZIP":"ZTM_TEST_UPDATE");
+        var source=Environment.GetEnvironmentVariable(asset.name==Archive?"ZTM_TEST_ZIP":asset.name==Program?"ZTM_TEST_MANAGER":"ZTM_TEST_UPDATE");
         if(!String.IsNullOrEmpty(source))File.Copy(source,target);
         else
 #endif
@@ -231,12 +231,18 @@ internal static class Feed {
             "sha256:"+p.files[Program]==release.assets.Single(x=>x.name==Program).digest,I18n.T("更新用ファイルが一致しません。","Update files do not match."));
         return p;
     }
-    public static Package Verify(string dir,string tag) {
+    public static Package Verify(string dir,string tag,string installedManager=null) {
         var p=Read<Package>(Path.Combine(dir,"package.json"));
         Expect(p.protocol==1&&p.tag==tag&&Tag.Match(tag).Groups[1].Value==p.version&&
             Regex.IsMatch(p.commit??"",@"\A[0-9a-f]{40}\z")&&p.files!=null&&Critical.All(p.files.ContainsKey),
             I18n.T("必要なファイルが見つかりません。","A required file is missing."));
-        foreach(var entry in p.files)Expect(Hash(SafeFile(dir,entry.Key))==entry.Value,I18n.T("ファイルが破損しています。","Damaged file  ")+entry.Key);
+        foreach(var entry in p.files){
+            var file=SafeFile(dir,entry.Key);
+            // Fresh archives always include the controller. Only a verified installed
+            // manifest may account for it separately from the editor files.
+            if(entry.Key==Program&&installedManager!=null&&entry.Value==installedManager&&!File.Exists(file))continue;
+            Expect(Hash(file)==entry.Value,I18n.T("ファイルが破損しています。","Damaged file  ")+entry.Key);
+        }
         return p;
     }
 }

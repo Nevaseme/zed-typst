@@ -54,7 +54,7 @@ RaTeX renders the math. Some KaTeX commands differ. Incomplete or oversized expr
 
 ## Manager and updates
 
-Setup installs the editor, Manager and Tinymist in the chosen folder. The default is `%LOCALAPPDATA%\ZedTypst`. Settings, samples and caches stay in the user profile. Running Setup again keeps the original location.
+Setup installs the editor, Manager and Tinymist in the chosen folder. The default is `%LOCALAPPDATA%\ZedTypst`. Settings, samples and caches stay in the user profile. Running Setup again keeps the original location. From 2.5, the current and previous editors share one `Zed-Typst-Manager.exe` in this folder. The first launch of the new Manager removes verified older copies. If an old process is still using a file, cleanup retries after exit or on the next launch.
 
 **Zed Typst** opens the editor. **Zed Typst Manager** opens settings and updates. Delete the downloaded Setup after installation if you like. Keep Manager installed for updates and recovery. The standalone Manager release asset is for older updaters. Open Manager from Start. **More → Create desktop shortcut** adds an editor shortcut. English is the default. Use **日本語** before installation or **More → 日本語** afterwards to change language.
 
@@ -75,7 +75,7 @@ Close Zed and use **More → Restore official Zed** before reinstalling or indep
 
 Starting with 2.4, installing in existing Zed keeps the original executable and a restore record in `%LOCALAPPDATA%\ZedTypstRecovery`. Keep this folder until you restore official Zed.
 
-Close Zed and run Setup again. Choose **Reinstall** to recover Manager, then **Open Manager → More → Restore official Zed**. If Manager is missing, Setup also offers **Restore official Zed** directly. Recovery requires the intact backup and a recognized Zed executable. Reinstalling does not recover deleted settings or documents.
+Close Zed and run the latest Setup. If only Manager is missing, **Reinstall** downloads the matching Manager from GitHub and verifies it. To return to the original editor, use **Open Manager → More → Restore official Zed**. If Manager is missing, Setup also offers **Restore official Zed** directly, even offline. Recovery requires the intact backup and a recognized Zed executable. Reinstalling does not recover deleted settings or documents.
 
 ## Removal
 

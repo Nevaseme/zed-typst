@@ -95,7 +95,7 @@ internal static partial class Manager {
     static string SeparateOnly {get{return I18n.T("この版は別インストール専用です。公式 Zed に戻してから選択してください。","This version requires a separate install. Restore official Zed before selecting it.");}}
     static string EditorFile(Slot slot){
         var dir=slot.PathName();
-        if(AssemblyNameForSlot(dir)<IntegrationMinimum)
+        if(ControllerVersion(slot)<IntegrationMinimum)
             throw new IOException(SeparateOnly);
         if(Feed.Hash(Path.Combine(dir,"package.json"))!=slot.index)throw new IOException(Changed);
         string file=Path.Combine(dir,Feed.Editor);
@@ -169,7 +169,7 @@ internal static partial class Manager {
             EditorFile(s.Active());
             File.WriteAllText(Queue,"");
         }
-        Save("state.json",s);
+        CommitManager(s);
         if(Integrated)Finish(s,false);
     }
     static bool Finish(Selection s,bool wait){

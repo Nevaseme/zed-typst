@@ -30,6 +30,17 @@ function Set-Feed([string]$Tag,[switch]$Unprotected,[switch]$BadHash){
         ConvertTo-Json -Depth 5|Set-Content $env:ZTM_TEST_JSON -Encoding utf8NoBOM
 }
 function Read-State { Get-Content "$env:ZTM_TEST_ROOT\state.json" -Raw |ConvertFrom-Json }
+$env:ZTM_TEST_MANAGER="$files\Zed-Typst-Manager.exe"
+function Assert-SingleManager {
+    $state=Read-State
+    if(!$state.installDir){$state.installDir=$env:ZTM_TEST_ROOT}
+    $all=@(Get-ChildItem -LiteralPath $state.installDir -Filter 'Zed-Typst-Manager.exe' -File -Recurse)
+    if($all.Count -ne 1 -or $all[0].FullName -ne "$($state.installDir)\Zed-Typst-Manager.exe" -or
+       (Get-FileHash $all[0].FullName).Hash -ne $state.current.manager -or !$state.current.managerVersion){
+        throw 'Expected exactly one verified Manager at the installation root'
+    }
+    if(Get-ChildItem -LiteralPath $state.installDir -Filter '.manager-*.retired' -File){throw 'Manager backup leaked'}
+}
 function Invoke-Client([string]$Mode,[int]$Expected=0,[string]$Destination=""){
     $sw=[Diagnostics.Stopwatch]::StartNew()
     $program=if($Mode -in 'install','install-here','setup-repair'){$setup}else{$exe}
@@ -56,6 +67,31 @@ Invoke-Client install 1
 if(Test-Path "$env:ZTM_TEST_ROOT\state.json"){throw 'Selected rejected release'}
 Set-Feed $tag
 Invoke-Client install
+Assert-SingleManager
+# Legacy installs kept a launcher at the root and a verified copy per slot.
+$legacy=Read-State
+$legacy.current.PSObject.Properties.Remove("managerVersion")
+$legacy|ConvertTo-Json -Depth 8|Set-Content "$env:ZTM_TEST_ROOT\state.json" -Encoding utf8NoBOM
+$oldCopy="$env:ZTM_TEST_ROOT\versions\$($legacy.current.directory)\Zed-Typst-Manager.exe"
+Copy-Item $env:ZTM_TEST_MANAGER $oldCopy
+# Keep a real managed image mapped while replacing the old launcher.
+$stub="$env:ZTM_TEST_ROOT\Zed-Typst-Manager.exe"
+@'
+using System.Reflection;
+[assembly: AssemblyProduct("Zed Typst")]
+[assembly: AssemblyVersion("2.4.0.0")]
+class OldLauncher { static void Main(){ System.Threading.Thread.Sleep(3000); } }
+'@ | Set-Content -LiteralPath "$test\OldLauncher.cs" -Encoding utf8NoBOM
+& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /platform:x64 /target:winexe "/out:$stub" "$test\OldLauncher.cs"
+if($LASTEXITCODE){throw 'Legacy launcher fixture failed'}
+$mapped=Start-Process -FilePath $stub -WindowStyle Hidden -PassThru
+try{
+    Invoke-Client auto
+    if((Get-FileHash -LiteralPath $stub).Hash -ne $legacy.current.manager){throw 'Controller not replaced'}
+}finally{[void]$mapped.WaitForExit(10000)}
+Invoke-Client tidy
+Assert-SingleManager
+Write-Output 'PASS running legacy Manager consolidation'
 $before=Read-State
 if((Get-FileHash "$env:ZTM_TEST_ROOT\Zed-Typst-Manager.exe").Hash -ne (Get-FileHash "$files\Zed-Typst-Manager.exe").Hash -or
     (Test-Path "$env:ZTM_TEST_ROOT\Zed-Typst-Setup.exe")){throw 'Bootstrap copied itself instead of the verified Manager'}
@@ -151,7 +187,9 @@ if((Read-State).current.tag -ne $newTag -or (Read-State).previous.directory -ne 
 $log="$env:ZTM_TEST_ROOT\manager.log"
 if(!(Select-String -LiteralPath $log -SimpleMatch "Activated $newTag delta " -Quiet)){throw 'Did not use verified delta'}
 Write-Output "PASS verified delta ($($delta.Length) bytes) and six-hour check interval"
+Assert-SingleManager
 Invoke-Client rollback
+Assert-SingleManager
 # A missing old file must recover from the verified full download.
 $prior="$env:ZTM_TEST_ROOT\versions\$first\app\pdfjs\pdf.min.mjs"
 Rename-Item -LiteralPath $prior -NewName 'pdf.min.mjs.old'
@@ -258,23 +296,31 @@ Invoke-Client install 1
 if((Read-State).installDir -ne $destination){throw 'Reopening Setup relocated the installation'}
 if(!(Test-Path "$env:ZTM_TEST_ROOT\integration.json") -or (Test-Path "$env:ZTM_TEST_ROOT\Desktop\Zed Typst.lnk") -or
     !(Test-Path "$env:ZTM_TEST_ROOT\Programs\Zed Typst Manager.lnk")){throw 'Unexpected first-install shortcuts'}
-# Removing the launcher alone can be fixed without a download.
+Assert-SingleManager
+# Setup retrieves only the exact Manager, including when the ZIP is unavailable.
+$savedZip=$env:ZTM_TEST_ZIP
+$env:ZTM_TEST_ZIP="$test\no-package.zip"
 Rename-Item -LiteralPath "$destination\Zed-Typst-Manager.exe" -NewName 'Launcher.only'
+$env:ZTM_TEST_MANAGER=$setup
+Invoke-Client setup-repair 1
+if(Test-Path "$destination\Zed-Typst-Manager.exe"){throw 'Accepted mismatched Manager'}
+$env:ZTM_TEST_MANAGER="$files\Zed-Typst-Manager.exe"
 Invoke-Client setup-repair
-if(!(Test-Path "$destination\Zed-Typst-Manager.exe") -or (Read-State).current.directory -ne $selected.current.directory){throw 'Offline launcher recovery failed'}
-# Restoring must work even with both copies of Manager unavailable.
-$inSlot="$destination\versions\$($selected.current.directory)\Zed-Typst-Manager.exe"
-Rename-Item -LiteralPath $inSlot -NewName 'Manager.hidden'
+Assert-SingleManager
+$env:ZTM_TEST_ZIP=$savedZip
+if(!(Test-Path "$destination\Zed-Typst-Manager.exe") -or (Read-State).current.directory -ne $selected.current.directory){throw 'Manager-only recovery failed'}
+# Restoring the original editor must work offline with no Manager.
 Rename-Item -LiteralPath "$destination\Zed-Typst-Manager.exe" -NewName 'Launcher.hidden'
 $process=Start-Process -FilePath $setup -ArgumentList '--test-restore' -WindowStyle Hidden -Wait -PassThru
 if($process.ExitCode){throw 'Setup failed to restore without Manager'}
 if((Get-FileHash $fixture).Hash -ne $originalHash){throw 'First-install restoration mismatch'}
 Invoke-Client setup-repair
-if(!(Test-Path "$destination\Zed-Typst-Manager.exe") -or !(Test-Path "$destination\versions\$((Read-State).current.directory)\Zed-Typst-Manager.exe")){throw 'Manager repair failed'}
+Assert-SingleManager
 $env:ZTM_TEST_ZIP="$files\Zed-Typst-Windows-x64.zip"
 $env:ZTM_TEST_UPDATE=$null
 Set-Feed $tag
 Invoke-Client "select-$tag"
+Assert-SingleManager
 $picked=Read-State
 if($picked.installDir -ne $destination -or !$picked.usePrevious -or $picked.previous.tag -ne $tag -or $picked.current.tag -ne $newTag -or $picked.auto){throw 'Newly downloaded old release replaced the controller'}
 Invoke-Client rollback
@@ -293,6 +339,7 @@ if(!(Test-Path $record) -or !(Test-Path $fixture)){throw 'Recovery depended on a
 $env:ZTM_TEST_ZIP=$next
 Set-Feed $newTag
 Invoke-Client setup-repair
+Assert-SingleManager
 if((Read-State).installDir -ne $destination -or !(Test-Path "$destination\Zed-Typst-Manager.exe") -or
     !(Test-Path "$env:ZTM_TEST_ROOT\integration.json")){throw 'Recovery lost program folder or integration'}
 Invoke-Client official
