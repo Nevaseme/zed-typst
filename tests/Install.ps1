@@ -26,7 +26,7 @@ foreach($file in 'Vez-Setup.exe','Zed-Typst-Manager.exe'){
     if($info.ProductName -cne 'Vez' -or $info.ProductVersion -cne $versionText){throw "Wrong product version for $file"}
 }
 $baseTag=$tag -replace '-r\d+$',''
-function Set-Feed([string]$Tag,[switch]$Unprotected,[switch]$BadHash){
+function Set-Feed([string]$Tag,[switch]$Unprotected,[switch]$BadHash,[string]$Repository='Nevaseme/Vez'){
     $assets=foreach($f in Get-ChildItem -LiteralPath $files -File){
         $name=$f.Name
         if($name -like 'Zed-Typst-Update-x64-*.zip'){
@@ -36,9 +36,10 @@ function Set-Feed([string]$Tag,[switch]$Unprotected,[switch]$BadHash){
         if($name -eq 'Zed-Typst-Windows-x64.zip'){$f=Get-Item -LiteralPath $env:ZTM_TEST_ZIP}
         $sha=(Get-FileHash -LiteralPath $f.FullName).Hash.ToLowerInvariant()
         if($BadHash -and $name -eq 'Zed-Typst-Windows-x64.zip'){$sha='0'*64}
-        @{name=$name;size=$f.Length;digest="sha256:$sha";browser_download_url="https://github.com/Nevaseme/zed-typst/releases/download/$Tag/$name"}
+        @{name=$name;size=$f.Length;digest="sha256:$sha";browser_download_url="https://github.com/$Repository/releases/download/$Tag/$name"}
     }
-    @{name="Vez $versionText";immutable=!$Unprotected;draft=$false;prerelease=$false;tag_name=$Tag;assets=$assets} |
+    @{url="https://api.github.com/repos/$Repository/releases/1357";html_url="https://github.com/$Repository/releases/tag/$Tag";
+      name="Vez $versionText";immutable=!$Unprotected;draft=$false;prerelease=$false;tag_name=$Tag;assets=$assets} |
         ConvertTo-Json -Depth 5|Set-Content $env:ZTM_TEST_JSON -Encoding utf8NoBOM
 }
 function Read-State { Get-Content "$env:ZTM_TEST_ROOT\state.json" -Raw |ConvertFrom-Json }
@@ -107,7 +108,7 @@ function Assert-SingleManager {
 }
 function Invoke-Client([string]$Mode,[int]$Expected=0,[string]$Destination="",[string]$Editor=""){
     $sw=[Diagnostics.Stopwatch]::StartNew()
-    $program=if($Mode -in 'install','install-here','setup-repair','setup-current'){$setup}else{$exe}
+    $program=if($Mode -in 'install','install-here','setup-update','setup-repair','setup-current'){$setup}else{$exe}
     $arguments="--$Mode"
     if($Destination){$arguments+=' "'+$Destination+'"'}
     if($Editor){$arguments+=' "'+$Editor+'"'}
@@ -125,6 +126,27 @@ $occupied=New-Item -ItemType Directory -Path "$test\existing-folder"
 Invoke-Client install 1 $occupied.FullName
 Invoke-Client install 1 '..\relative'
 if((Get-Content -LiteralPath "$occupied\original.txt") -ne 'keep'){throw 'Modified occupied folder'}
+# The release and assets must agree on a single repository from the pinned feed.
+Set-Feed $tag -Repository 'Nevaseme/zed-typst'
+$env:ZTM_TEST_LEGACY_JSON="$test\bridge.json"
+Copy-Item -LiteralPath $env:ZTM_TEST_JSON -Destination $env:ZTM_TEST_LEGACY_JSON
+$env:ZTM_TEST_EMPTY_FEED='1'
+try { Invoke-Client check-feed } finally { $env:ZTM_TEST_EMPTY_FEED=$null }
+Set-Feed $tag -Repository 'Nevaseme/renamed-editor'
+Invoke-Client check-feed
+$release=Get-Content $env:ZTM_TEST_JSON -Raw | ConvertFrom-Json
+($release.assets | Where-Object name -eq 'Zed-Typst-Manager.exe').browser_download_url="https://github.com/Nevaseme/Vez/releases/download/$tag/Zed-Typst-Manager.exe"
+$release | ConvertTo-Json -Depth 5 | Set-Content $env:ZTM_TEST_JSON -Encoding utf8NoBOM
+Invoke-Client check-feed 1
+Set-Feed $tag -Repository 'unrelated/Vez'
+Invoke-Client check-feed 1
+Set-Feed $tag
+$release=Get-Content $env:ZTM_TEST_JSON -Raw | ConvertFrom-Json
+$release.html_url="https://github.com/Nevaseme/Vez/releases/tag/$tag-other"
+$release | ConvertTo-Json -Depth 5 | Set-Content $env:ZTM_TEST_JSON -Encoding utf8NoBOM
+Invoke-Client check-feed 1
+$env:ZTM_TEST_LEGACY_JSON=$null
+Write-Output 'PASS repository rename, mismatched assets, foreign owner and mismatched tag'
 Set-Feed $tag -Unprotected
 Invoke-Client install 1
 Set-Feed $tag -BadHash
@@ -144,6 +166,22 @@ $extensions="$env:ZTM_TEST_ROOT\data\extensions"
 if((Get-Item -LiteralPath "$extensions\index.json").LastWriteTimeUtc -le
    (Get-Item -LiteralPath "$extensions\installed").LastWriteTimeUtc){
     throw 'The bundled Typst index would be rebuilt on first launch'
+}
+# Simulate a pre-migration controller version without changing the signed-off files.
+$statePath="$env:ZTM_TEST_ROOT\state.json"
+$originalState=[IO.File]::ReadAllText($statePath)
+$beforeUpgrade=Read-State
+$beforeUpgrade.current.managerVersion='3.0.1.0'
+$beforeUpgrade | ConvertTo-Json -Depth 8 | Set-Content $statePath -Encoding utf8NoBOM
+$env:ZTM_TEST_FEED_UPGRADE=$env:ZTM_CAPTURE='1'
+try{
+    $window=Start-Process -FilePath $setup -WindowStyle Hidden -Wait -PassThru
+    if($window.ExitCode -or !(Test-Path "$env:ZTM_TEST_ROOT\layout.ok")){throw 'Existing Vez did not offer an in-place update'}
+    Invoke-Client setup-update
+    if((Read-State).current.directory -ne $beforeUpgrade.current.directory){throw 'Setup replaced an identical release'}
+}finally{
+    $env:ZTM_TEST_FEED_UPGRADE=$env:ZTM_CAPTURE=$null
+    [IO.File]::WriteAllText($statePath,$originalState)
 }
 # A user may have turned an old sample into a real document.
 [void](New-Item -ItemType Directory -Path "$env:ZTM_TEST_ROOT\sample")

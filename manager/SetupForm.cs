@@ -19,7 +19,7 @@ internal sealed class SetupForm:Form {
     readonly LinkLabel language=new LinkLabel(),manage=new LinkLabel();
     readonly Button fix=new Button(),remove=new Button(),current=new Button();
     readonly Timer timer=new Timer{Interval=400};
-    bool ready,repair;
+    bool ready,repair,upgrade;
     Process job;
     readonly float scale;
 
@@ -136,6 +136,11 @@ internal sealed class SetupForm:Form {
         ready=state.current!=null||Manager.Integrated;
         bool legacy;
         repair=Manager.NeedsRepair(state.current,out legacy);
+#if SETUP
+        upgrade=ready&&!repair&&Manager.NeedsFeedUpdate(state.current);
+#else
+        upgrade=false;
+#endif
         if(ready)folder.Text=Manager.InstallDir;
         heading.Text=repair?T("Vez の復旧","Recover Vez"):ready?T("Vez はインストール済みです","Vez is installed"):T("Vez のインストール","Install Vez");
         caption.Text=T("インストール先","Installation folder");
@@ -163,7 +168,7 @@ internal sealed class SetupForm:Form {
         if(repair)action.Text=T("再インストール","Reinstall");
         status.Text=repair?T("インストールを修復できます。","Reinstall to repair Vez."):ready?T("スタートメニューからも起動できます。","You can also open the editor from Start."):
             T("アプリ本体の保存先です。設定はユーザーごとに保存されます。","Settings stay in your Windows user profile.");
-        if(legacy){
+        if(legacy||upgrade){
             heading.Text=T("Vez の更新","Update Vez");
             action.Text=T("更新","Update");
             status.Text=T("この Setup から旧版を更新できます。","Use Setup to update the older installation.");
@@ -191,14 +196,14 @@ internal sealed class SetupForm:Form {
     }
     void Start(bool forceRepair,bool returnToCurrent=false){
         if(job!=null)return;
-        if(ready&&!repair&&!forceRepair&&!returnToCurrent){Manager.Launch(null);Close();return;}
+        if(ready&&!repair&&!upgrade&&!forceRepair&&!returnToCurrent){Manager.Launch(null);Close();return;}
         if(!ready&&Manager.State().current!=null){RefreshPage();return;}
         if(!ready&&here.Checked&&editor==null){
             editor=Manager.PickEditor(this);
             if(editor==null)return;
             ShowChoice();
         }
-        job=Manager.StartInstall(folder.Text.Trim(),here.Checked,repair||forceRepair,editor,returnToCurrent);
+        job=Manager.StartInstall(folder.Text.Trim(),here.Checked,repair||forceRepair,editor,returnToCurrent,upgrade);
         explorer.Enabled=false;
         fix.Enabled=remove.Enabled=current.Enabled=false;
         separate.Enabled=choose.Enabled=manage.Enabled=folder.Enabled=browse.Enabled=here.Enabled=action.Enabled=language.Enabled=false;
@@ -262,6 +267,8 @@ internal sealed class SetupForm:Form {
                 (repair&&action.Text!=T("再インストール","Reinstall"))))throw new Exception("Recovery choices missing");
             if(ready&&!repair&&(!fix.Visible||!remove.Visible||current.Visible!=Manager.State().usePrevious))
                 throw new Exception("Maintenance actions missing");
+            if(Environment.GetEnvironmentVariable("ZTM_TEST_FEED_UPGRADE")=="1"&&
+                (repair||!upgrade||action.Text!=T("更新","Update")))throw new Exception("Missing feed update action");
             if(Environment.GetEnvironmentVariable("ZTM_TEST_LEGACY")=="1"&&
                 (!repair||manage.Visible||action.Text!=T("更新","Update")))throw new Exception("Missing legacy update action");
             foreach(Control control in Controls)

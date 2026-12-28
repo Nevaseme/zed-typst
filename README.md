@@ -1,23 +1,7 @@
 # Vez
 
-[日本語](README.ja.md)
+Development and new releases have moved to [Nevaseme/Vez](https://github.com/Nevaseme/Vez).
 
-Vez is an independent Windows editor based on [Zed](https://zed.dev) with live [Typst](https://typst.app) preview. Click the typeset text to jump back to the source.
+Existing installations use this repository to receive the updater for the new location. Leave automatic updates on or choose **Check for Updates**. You can keep your settings and documents.
 
-**[Download for Windows x64](https://github.com/Nevaseme/zed-typst/releases/latest)** · [User guide](docs/guide.md)
-
-Already using Zed Typst? Choose **Check for Updates** to upgrade to Vez and keep your settings.
-
-![Typst source on the left and the typeset equation and table on the right](docs/preview.png)
-
-## Getting started
-
-1. Run `Vez-Setup.exe`. Setup downloads Vez and Tinymist.
-2. Choose **Install as a separate editor** to keep your current Zed. To use your existing shortcuts and copy your settings, close Zed and choose **Replace existing Zed**.
-3. Open a `.typ` file and press **F8**. The preview updates as you type. [Try the example above](manager/example.typ).
-
-Press **F8** in a Markdown file to preview it with LaTeX math.
-
-Choose **☰ → Check for Updates** or **Help → Check for Updates**. To [restore the original Zed](docs/guide.md#restore-zed), open **Settings → Vez**.
-
-[Build from source](docs/build.md) · [GPL-3.0-or-later](LICENSE)
+[日本語](README.ja.md) · [User guide](docs/guide.md)

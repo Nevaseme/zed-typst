@@ -19,6 +19,8 @@ internal sealed class Asset {
     public string browser_download_url {get;set;}
 }
 internal sealed class Release {
+    public string url {get;set;}
+    public string html_url {get;set;}
     public string name {get;set;}
     public string tag_name {get;set;}
     public bool draft {get;set;}
@@ -34,8 +36,9 @@ internal sealed class Package {
     public Dictionary<string,string> files {get;set;}
 }
 internal static class Feed {
-    public const string Page="https://github.com/Nevaseme/zed-typst";
-    const string Api="https://api.github.com/repositories/1510311169/releases";
+    public const string Page="https://github.com/Nevaseme/Vez";
+    const string Api="https://api.github.com/repositories/1514932096/releases";
+    const string LegacyApi="https://api.github.com/repositories/1510311169/releases";
     public const string Archive="Zed-Typst-Windows-x64.zip";
     const string UpdatePrefix="Zed-Typst-Update-x64-";
     // These are the only files that an update can borrow from an installed slot.
@@ -83,7 +86,8 @@ internal static class Feed {
             int code=(int)res.StatusCode;
             var next=res.Headers.Location;
             res.Dispose();
-            if(code==404 && url.StartsWith(Api+"/tags/",StringComparison.Ordinal))throw new MissingRelease();
+            if(code==404 && (url==Api+"/latest"||url.StartsWith(Api+"/tags/",StringComparison.Ordinal)||
+                url.StartsWith(LegacyApi+"/tags/",StringComparison.Ordinal)))throw new MissingRelease();
             if(code>=300 && code<400 && next!=null){uri=new Uri(uri,next);continue;}
             throw new IOException(I18n.T("GitHub に接続できませんでした (HTTP ","GitHub returned HTTP ")+code+I18n.T(")。しばらくしてから再試行してください。",". Try again later."));
         }
@@ -94,14 +98,20 @@ internal static class Feed {
         if(!op.Wait(90000))throw new IOException(I18n.T("ダウンロードがタイムアウトしました。","Download timed out."));
         return op.GetAwaiter().GetResult();
     }
-    static string Fetch(string suffix) {
+    static string Fetch(string suffix,bool legacy=false) {
 #if TEST
         if(Environment.GetEnvironmentVariable("ZTM_TEST_OFFLINE")=="1")throw new HttpRequestException("Offline");
+        var previous=Environment.GetEnvironmentVariable("ZTM_TEST_LEGACY_JSON");
+        if(legacy&&suffix.StartsWith("?"))return "[]";
+        if(!String.IsNullOrEmpty(previous)){
+            if(legacy)return File.ReadAllText(previous,Encoding.UTF8);
+            if(Environment.GetEnvironmentVariable("ZTM_TEST_EMPTY_FEED")=="1")throw new MissingRelease();
+        }
         var path=Environment.GetEnvironmentVariable(suffix.StartsWith("?")?"ZTM_TEST_LIST":"ZTM_TEST_JSON");
         if(!String.IsNullOrEmpty(path))return File.ReadAllText(path,Encoding.UTF8);
 #endif
         using(var client=NewClient())
-        using(var res=Request(client,Api+suffix))
+        using(var res=Request(client,(legacy?LegacyApi:Api)+suffix))
         using(var stream=res.Content.ReadAsStreamAsync().GetAwaiter().GetResult())
         using(var result=new MemoryStream()){
             var b=new byte[32768];int n;
@@ -112,30 +122,52 @@ internal static class Feed {
             return Encoding.UTF8.GetString(result.GetBuffer(),0,(int)result.Length);
         }
     }
-    public static Release Latest(){ return Json<Release>(Fetch("/latest")); }
+    // During migration the new feed can be empty. Only an actual 404 can
+    // consult the original repository. Never retry a broken or untrusted release.
+    static Release Lookup(string suffix){
+        string data;
+        try{data=Fetch(suffix);}
+        catch(MissingRelease){data=Fetch(suffix,true);}
+        return Json<Release>(data);
+    }
+    public static Release Latest(){return Lookup("/latest");}
     public static Release ByTag(string tag){
         Expect(Tag.IsMatch(tag??""),I18n.T("版名が不正です。","Invalid release tag."));
 #if TEST
         if(tag==Environment.GetEnvironmentVariable("ZTM_TEST_MISSING_TAG"))throw new MissingRelease();
 #endif
-        var release=Json<Release>(Fetch("/tags/"+tag));
+        var release=Lookup("/tags/"+tag);
         Expect(release!=null&&release.tag_name==tag,I18n.T("指定した版を確認できません。","The selected release could not be verified."));
         Validate(release);
         return release;
     }
-    public static Release[] History(int page){
+    public static Release[] History(int page,out bool more){
         if(page<1)throw new ArgumentOutOfRangeException("page");
-        return Json<Release[]>(Fetch("?per_page=25&page="+page));
+        var list=Json<Release[]>(Fetch("?per_page=25&page="+page));
+        more=list.Length==25;
+        if(more)return list;
+        var old=Json<Release[]>(Fetch("?per_page=25&page=1",true));
+        return list.Concat(old).ToArray();
     }
     public static string Label(Release release){
         var m=Regex.Match(release.name??"",@"\b(Vez|Manager|Zed Typst)\s+(\d+\.\d+\.\d+)");
         var v=Tag.Match(release.tag_name);
         return (m.Success?(m.Groups[1].Value=="Vez"?"Vez ":"Zed Typst ")+m.Groups[2].Value+"  ·  ":"")+"Zed "+v.Groups[1].Value+"  ·  r"+v.Groups[2].Value;
     }
+    // Fetch uses the repository ID. Derive the current name from that response,
+    // then require both the release page and every asset to match it exactly.
+    static readonly Regex ReleaseApi=new Regex(@"\Ahttps://api\.github\.com/repos/Nevaseme/([A-Za-z0-9_-][A-Za-z0-9_.-]{0,99})/releases/[1-9][0-9]*\z");
+    static string ReleasePage(Release release){
+        var match=ReleaseApi.Match(release.url??"");
+        string page="https://github.com/Nevaseme/"+match.Groups[1].Value;
+        Expect(match.Success&&release.html_url==page+"/releases/tag/"+release.tag_name,
+            I18n.T("リリースの配布元を確認できません。","Cannot verify the release origin."));
+        return page;
+    }
     static Asset ValidatedAsset(Release release,string name){
         var file=release.assets.SingleOrDefault(a=>a.name==name);
         Expect(file!=null&&file.size>0&&file.size<=MaxDownload&&
-            file.browser_download_url==Page+"/releases/download/"+release.tag_name+"/"+name&&
+            file.browser_download_url==ReleasePage(release)+"/releases/download/"+release.tag_name+"/"+name&&
             Regex.IsMatch(file.digest??"",@"\Asha256:[0-9a-f]{64}\z"),I18n.T("リリースの検証に失敗しました。","Could not verify release file  ")+name);
         return file;
     }

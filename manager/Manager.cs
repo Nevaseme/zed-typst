@@ -58,7 +58,7 @@ internal sealed class Note {
     public bool error {get;set;}
 }
 internal static partial class Manager {
-    internal const string AppVersion="0.2.0";
+    internal const string AppVersion="0.2.1";
     static string DisplayVersion(Version v){
         return v.Major==3?v.Minor+"."+v.Build+"."+v.Revision:v.ToString(3);
     }
@@ -192,10 +192,14 @@ internal static partial class Manager {
     static bool Allowed(string cmd){
         return Commands.Contains(cmd)||(cmd.StartsWith("select-",StringComparison.Ordinal)&&Feed.Tag.IsMatch(cmd.Substring(7)));
     }
-    internal static Process StartInstall(string path,bool here,bool repair,string editor,bool returnToCurrent){
+    internal static Process StartInstall(string path,bool here,bool repair,string editor,bool returnToCurrent,bool update){
         if(Busy())throw new IOException(I18n.T("別の更新処理が進行中です。","Another update is running."));
-        string args=returnToCurrent?"--setup-current":repair?"--setup-repair":(here?"--install-here ":"--install ")+Quote(path)+(here&&editor!=null?" "+Quote(editor):"");
+        string args=returnToCurrent?"--setup-current":repair?"--setup-repair":update?"--setup-update":(here?"--install-here ":"--install ")+Quote(path)+(here&&editor!=null?" "+Quote(editor):"");
         return Process.Start(new ProcessStartInfo(Application.ExecutablePath,args){UseShellExecute=false,WorkingDirectory=Root,CreateNoWindow=true});
+    }
+    // Older controllers reject the renamed repository before they can update themselves.
+    internal static bool NeedsFeedUpdate(Slot current){
+        return current!=null&&ControllerVersion(current)<new Version(3,0,2,1);
     }
     internal static bool NeedsRepair(Slot current,out bool legacy){
         legacy=false;
@@ -648,6 +652,10 @@ internal static partial class Manager {
                 else Tidy(s);
                 return 0;
             }
+            if(cmd=="setup-update"){
+                if(s.current==null)throw new InvalidOperationException("No installation to update");
+                cmd="update";
+            }
             if(cmd=="setup-repair"){
                 if(s.current==null&&!Integrated)throw new IOException("No installation to repair");
                 Directory.CreateDirectory(InstallDir);
@@ -812,13 +820,14 @@ internal static partial class Manager {
         }catch(Exception e){WriteLog("Shortcuts: "+e.Message);}
     }
     static int ListVersions(string page){
-        var releases=Feed.History(Int32.Parse(page));
+        bool more;
+        var releases=Feed.History(Int32.Parse(page),out more);
         var items=new System.Collections.Generic.List<object>();
         foreach(var release in releases){
             try{Feed.Validate(release);}catch(InvalidDataException){continue;}
             items.Add(new {tag=release.tag_name,label=Feed.Label(release)});
         }
-        var data=Utf8.GetBytes(new JavaScriptSerializer().Serialize(new {items,more=releases.Length==25}));
+        var data=Utf8.GetBytes(new JavaScriptSerializer().Serialize(new {items,more}));
         using(var output=Console.OpenStandardOutput())output.Write(data,0,data.Length);
         return 0;
     }
@@ -857,7 +866,7 @@ internal static partial class Manager {
             try{Feed.Validate(Feed.Latest());return 0;}
             catch(Exception e){Console.Error.WriteLine(e.GetBaseException().Message);return 1;}
         }
-        bool installer=flag=="--install"||flag=="--install-here"||flag=="--setup-repair"||flag=="--setup-current";
+        bool installer=flag=="--install"||flag=="--install-here"||flag=="--setup-repair"||flag=="--setup-update"||flag=="--setup-current";
         bool worker=installer||flag=="--versions"||(flag.StartsWith("--")&&Allowed(flag.Substring(2)));
         try{
             Directory.CreateDirectory(Root);
